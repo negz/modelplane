@@ -12,6 +12,10 @@
 let
   vale = import ./vale.nix { inherit pkgs self; };
 
+  # What the fleet scheduling simulator's tests import, beyond the standard
+  # library.
+  fleetsimVenv = pythonSet.mkVirtualEnv "fleetsim-env" { pytest = [ ]; };
+
   # Each function exports a 'function' Python module, so tests must run from
   # a directory where that module is importable via the venv, and one pytest
   # session can't hold two functions' tests. We copy tests/ from the source
@@ -102,6 +106,17 @@ in
       touch $out/.supported-drivers-mirror-checked
     '';
 
+  # Run the fleet scheduling simulator's unit tests. The simulator is a package
+  # under hack/, imported as hack.fleetsim, so the tests run from a directory
+  # holding hack/, where python -m pytest puts it on the path.
+  fleetsim = pkgs.runCommand "modelplane-fleetsim" { } ''
+    cp -r ${self}/hack hack
+    cp ${self}/pyproject.toml pyproject.toml
+    ${fleetsimVenv}/bin/python -m pytest hack/fleetsim/tests
+    mkdir -p $out
+    touch $out/.fleetsim-tests-passed
+  '';
+
   # Check the function unit tests against the rules in CONTRIBUTING.md's Tests
   # section that an AST can decide, such as how a table and its test are laid
   # out and what a case's name and reason look like. The checker uses only the
@@ -142,9 +157,11 @@ in
   # against a venv that provides the function's dependencies, pytest, which the
   # tests import, and the protobuf type stubs ty needs to resolve the SDK's
   # generated Struct and Duration. It then runs on e2e/, against the packages
-  # the e2e app runs the tests with (see apps.nix), and on hack/ with no venv:
-  # its checkers use the standard library, apart from the supported drivers
-  # checker's import of compose-serving-stack, which ty can't resolve there.
+  # the e2e app runs the tests with (see apps.nix), on the fleet simulator in
+  # hack/fleetsim, against the packages its tests run with, and on the rest of
+  # hack/ with no venv: its checkers use the standard library, apart from the
+  # supported drivers checker's import of compose-serving-stack, which ty can't
+  # resolve there.
   #
   # Unlike mkFunctionTest, which runs the function module from the venv, ty
   # checks the source, so we copy it from the tree: each function's function/
@@ -200,7 +217,8 @@ in
           check_function ${f.name} ${f.venv}
         '') functionVenvs}
         check e2e --python ${e2eVenv} e2e
-        check hack hack
+        check hack/fleetsim --python ${fleetsimVenv} hack/fleetsim
+        check hack --exclude hack/fleetsim hack
 
         if [ ''${#failed[@]} -gt 0 ]; then
           echo "ty found errors in: ''${failed[*]}" >&2

@@ -94,6 +94,8 @@ allow-star-arg-any = true
 "hack/check_function_tests.py" = ["T201"]
 "hack/check_list_selectors.py" = ["T201"]
 "hack/check_supported_drivers.py" = ["T201"]
+# The fleet simulator's CLI prints its summary.
+"hack/fleetsim/__main__.py" = ["T201"]
 # Generated serving stack lists carry upstream chart values verbatim; long
 # string literals and unicode arrive from the recipes.
 "functions/*/function/stacks/clouds/generated/**" = ["E501", "RUF001", "RUF002", "RUF003"]

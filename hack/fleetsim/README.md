@@ -1,0 +1,328 @@
+# Fleet scheduling simulator
+
+A discrete-event simulator for choosing between designs for Modelplane's fleet
+scheduler, in a world with more work than GPUs. It runs the same generated
+workload against each scheduler variant and reports what each costs in idle
+GPUs, waiting, disruption and scheduler work.
+
+The question it exists to answer: does one fleet scheduler that makes decisions
+one at a time, against a view that includes its own recent decisions, fix
+misplacement on its own (variant B)? Or does each cluster also need to confirm
+and reserve a placement against its live nodes before the fleet commits to it
+(variant C)? Variant A, Modelplane's scheduler today, is to be added as an
+adapter that drives the real `schedule()`.
+
+## Running it
+
+From the repository root:
+
+```bash
+# Every variant on the baseline scenario, 3 seeds, LeastAllocated clusters.
+nix run .#fleetsim
+
+# Both cluster node-choice policies, two scenarios, results as JSON too.
+nix run .#fleetsim -- --scenario baseline failures \
+  --node-choice LeastAllocated MostAllocated --json results.json
+
+# The unit tests.
+nix run .#test -- fleetsim
+```
+
+The simulator uses only the standard library, so `python3 -m hack.fleetsim`
+works too. `--help` lists the toggles: `--cluster-gang`, `--no-priority`,
+`--no-correction`, `--oversubscription`, `--seeds`, `--days` and `--jobs`. A
+run of the baseline, 12 simulated hours of warm-up and 3 days measured, takes
+about half a minute. Runs go in parallel, one per CPU.
+
+The output is a markdown section per scenario, with a table per goal. Each
+cell is the mean and standard deviation across seeds. `--json` writes every
+run's metrics, which include some the tables leave out.
+
+## Layout
+
+| Module | Holds |
+|---|---|
+| `engine.py` | The clock and event queue. Events at the same time run in the order they were scheduled. |
+| `fit.py` | Node choice and fit on lists of free GPUs: shared by clusters, schedulers and metrics. |
+| `kube.py` | A cluster: nodes, pools, its scheduler, autoscaler, failures and published view. |
+| `workload.py` | Replica shapes, the catalog, and demand generation. |
+| `fleet.py` | Deployments, replicas and their lifecycle, and the `Scheduler` protocol variants implement. |
+| `central.py` | Variants B and C. |
+| `metrics.py` | GPU-use sampling and the end-of-run summary. |
+| `scenarios.py` | The fleet and the scenarios. |
+| `run.py` | One run: scenario, variant, seed. `SCHEDULERS` maps variant names to schedulers. |
+| `__main__.py` | The CLI. |
+
+## The model
+
+Time is in seconds. Every run warms up for 12 hours, then measures for 3 days
+(`--days`), sampling GPU use every 60 seconds.
+
+### Fleet and clusters
+
+The fleet (`scenarios.FLEET`) is six clusters with two or three pools each:
+136 H100 nodes of 8 GPUs and 112 L4 nodes of 4 GPUs, 1,536 GPUs in all. A pool
+has one GPU kind and node size, and between `min_nodes` and `max_nodes` nodes.
+A node is provisioning, ready or failed.
+
+Each cluster runs a scheduler modelled on kube-scheduler. Pods are pinned to a
+pool. Every second it binds the oldest pending pod that fits a ready node of
+its pool, skipping pods that don't fit, until none can bind. It picks among
+nodes by `LeastAllocated` (most free GPUs) or `MostAllocated` (fewest free GPUs
+that fit). Ties go to the node in the lowest slot. With `--cluster-gang` it
+binds a replica's pending pods all at once, or none of them. A pod pinned to a
+node holds that node's GPUs from the moment it's pinned, and binds only there.
+
+Each cluster publishes a view of its pools: each ready node's free GPUs, the
+pool's node count (ready or not) and maximum, and which pods hold GPUs. A view
+reaches the fleet 15 seconds after the state it shows.
+
+The autoscaler looks at an autoscaled pool every 10 seconds while it has
+pending pods that aren't pinned to a node. Like cluster-autoscaler, it counts
+the room on ready and provisioning nodes first, then bin-packs the rest onto
+new nodes, up to `max_nodes`. New nodes are ready 8 minutes later. The cloud
+can supply a pool only so many nodes (`obtainable`), which changes over time.
+If it supplies fewer than asked, the autoscaler takes what it can get, backs
+off for 5 minutes, and the failure becomes observable 30 seconds later. Nodes
+empty for 15 minutes are removed, highest slot first, down to `min_nodes`.
+
+A node fails as a Poisson process per pool slot (mean 30 days), so failures are
+the same whichever nodes a variant uses. A failure only takes effect if the
+slot holds a ready node. The node's pods are lost and it's ready again, empty,
+after 1 to 4 hours.
+
+### Workloads
+
+A replica's shape is its engines. An engine runs `copies` copies of its
+members, all on one pool, and a replica's engines all run on one cluster,
+though they may use different pools. The catalog is the spec's: small (1 to 4
+one-GPU pods), medium (one pod of 2 or 4 GPUs), large (one 8-GPU pod),
+multi-node (a leader and a worker, 8 GPUs each), and prefill/decode (three
+one-GPU and two two-GPU pods). Whole-node shapes only run on H100. A
+deployment's shape, priority class and lifetime are drawn when it arrives.
+
+Each GPU kind gets its own stream of deployments, at the Poisson rate that by
+Little's law requests 1.5 times that kind's GPUs (at max nodes) in steady
+state. Deployments alive at the start arrive over the first hour. A deployment
+lives a mean of a day. Its desired replicas start between 1 and 4 and move by
+-1, 0 or +1, each equally likely, about hourly, between 1 and twice the
+starting count less one.
+
+Post-training jobs arrive every 2 hours on average in the scenarios that have
+them. A job is a gang of 1 to 8 whole H100 nodes, at priority 10, that needs 2
+to 12 hours of running. It checkpoints every 30 minutes of running. Preempted
+or lost, it resumes from its last checkpoint. Done, it leaves.
+
+All of this is generated before the run from the run's own random streams. A
+seed gives every variant the same deployments, replica counts, jobs, failures
+and stockouts.
+
+### Replica lifecycle
+
+A replica is Waiting (no cluster), Assigned (on a cluster, some pods not
+bound), Starting (every pod bound, cold start running), Serving, or Draining
+(preempted, holding its GPUs for 60 seconds before its pods are deleted).
+
+Placing a replica creates its pods, which appear on the cluster 15 seconds
+later. A pod lost to a node failure stops its replica serving. The replica
+starts again, with a full cold start, once its pods are all bound again.
+
+A ready node's GPUs are serving, loading, stranded, draining or idle, by the
+state of the replica whose pod holds them: Serving, Starting, Assigned and
+Draining respectively. A replica whose recreated pods haven't bound yet is
+Assigned, so the GPUs its other pods hold count as stranded. Once they've all
+bound it's Starting, so they count as loading.
+
+### Variants
+
+Variants share everything above and differ only in how they place replicas.
+Each implements `fleet.Scheduler`, and `run.SCHEDULERS` names them.
+
+**B: one fleet scheduler, predicted fit.** A pass over the Waiting replicas
+runs 5 seconds after anything that could let one fit: a replica starts
+waiting, or a published view shows more room. It takes replicas in priority
+order, then oldest first. It judges fit against a ledger: each node's free GPUs
+from the published view, less its own pods the view doesn't show yet (an
+assume cache), each charged to the node it predicted the pod would land on.
+It predicts as Modelplane does today: each pod on the node with the most free
+GPUs, smallest pods first. A pool's nodes it could still add count as empty
+nodes. Of the clusters a replica fits, it takes the one hosting the fewest of
+its deployment's replicas, then the first by name. The cluster then binds the
+pods by its own node choice.
+
+If a replica fits nowhere, B looks for strictly lower priority replicas whose
+removal would make it fit one cluster. It credits each victim's GPUs back to
+the nodes it predicted the victim's pods are on. It takes victims lowest
+priority first, then the most recently started (one not serving counts as most
+recent), until the replica fits, then spares each victim it can, most valuable
+first. Of the clusters where that works, it takes the one with the lowest
+priority victims, then the fewest. Victims drain, then wait again with their
+original arrival times. Meanwhile the preemptor holds the GPUs in the ledger,
+and is assigned to that cluster once its victims are gone.
+
+A replica that isn't fully bound 15 minutes after it was placed, or after it
+lost pods, is taken off its cluster to wait again. That's a correction.
+
+When a deployment's desired replicas drop, B and C remove its Waiting
+replicas first, then those not serving yet, then the most recently started.
+
+**C: one fleet scheduler, cluster-confirmed.** The same queue, ledger and
+ranking as B. Instead of assigning, it asks the best cluster to admit the
+replica, and on refusal the next, each ask a 5-second round trip. The cluster
+checks its live nodes, placing the largest pods first by its own node choice.
+If they all fit, it pins each pod to a node and holds its GPUs. Otherwise it
+refuses. C's ledger charges its pods to the nodes they're pinned to.
+
+A cluster may admit against nodes an autoscaled pool could still add. Those
+pods are pinned to the pool, not a node. When the autoscaler's failure to get
+nodes becomes observable, the cluster keeps those admissions, in the order it
+made them, while the nodes the pool has or is provisioning have room for them.
+It withdraws the rest, and those replicas wait again. Until the autoscaler's
+backoff ends, neither the scheduler nor the cluster counts on that pool
+growing.
+
+If a replica fits nowhere, C finds the clusters where preemption would make it
+fit, as B does, but its ledger knows where pods are pinned. It asks each to
+admit the replica. The cluster first tries without preemption, then chooses
+victims against its live nodes, so that removing them frees specific nodes.
+The preemptor's pods are pinned to those nodes at once, and bind when the
+victims have drained.
+
+When a node fails, the cluster pins the lost pods to other nodes of their pool
+if it has room, including room the pool could grow into. Otherwise it
+withdraws the replica's admission. C has no correction.
+
+**Toggles.** `--no-priority` orders the queue oldest first and turns
+preemption off. `--no-correction` turns B's correction off. `--cluster-gang`
+and `--node-choice` change every cluster.
+
+## Metrics
+
+| Goal | Metric |
+|---|---|
+| 1 | GPU-hours on ready nodes by category: serving, loading, stranded, draining, idle. |
+| 1 | Idle while a pod waits: at each sample, the free GPUs on each ready node with room for a pod of some Waiting replica of its GPU kind, or some pending pod of its pool. Free means neither allocated nor reserved. |
+| 1 | Idle while a replica fits: at each sample, the free GPUs of each pool that some Waiting replica fits on whole, now, against the live nodes. |
+| 2 | Minutes from a replica being wanted to first serving, by priority class: p50, p90, p99 and max, over the replicas wanted after the warm-up that served. Never served counts the replicas there at the end that never have. Removed unserved counts those wanted after the warm-up and removed, by scale-down or their deployment leaving, before they served. |
+| 4 | Preemptions, corrections, withdrawals and replicas that lost pods to failures, and the GPU-hours spent loading because of each. |
+| 5 | The longest any replica waited to first serve, counting a replica that never did up to its removal or the end. Replicas not serving at the end that have waited over an hour. |
+| 7 | Post-training GPU-hours kept by checkpoints, and jobs completed. |
+| Cost | Scheduler passes, assignments, admission attempts and refusals. |
+
+Counters and GPU-hours cover only the measured period, after the warm-up.
+
+## What the default demand can't show
+
+At the default 1.5x oversubscription, two scenarios measure little.
+
+- **Autoscaled pools sit at their maximum.** They grow to `max_nodes` during
+  the warm-up, and with more work than GPUs no node is ever empty for 15
+  minutes, so none is removed and none needs adding. After the warm-up the
+  autoscaled scenario is the baseline: no scale-up fails, and nothing is
+  withdrawn or corrected for a stockout.
+- **Post-training never runs.** A job needs whole nodes, and Waiting dev
+  replicas, at higher priority, take every GPU that frees up first. Useful
+  post-training GPU-hours and jobs completed are zero for every variant.
+
+Both come alive below 1x, where demand sometimes leaves nodes empty, for
+example `--scenario autoscaled post-training --oversubscription 0.9`.
+
+## Interpretations of the spec
+
+Where the spec was silent or ambiguous, the simulator does the following.
+
+- **B's preemption is node-level, against its beliefs.** The spec has B use
+  "the same predicted view" for preemption, and C be node-aware. B's predicted
+  view is per node, so B credits a victim's GPUs to the nodes it predicted the
+  victim's pods are on, which may not be where the cluster bound them. C's
+  ledger knows where its pods are pinned, and its cluster decides against live
+  nodes. The other reading, crediting victims to each pool's total free GPUs,
+  can't see fragmentation at all, and makes B a strawman.
+- **B assigns a preemptor without rechecking fit** once its victims are gone,
+  so its belief about where they were is what decides.
+- **Every variant pays the 15-second creation delay** the spec gives A, since
+  B and C also create a ModelReplica that becomes pods. C's reservation holds
+  the GPUs from admission.
+- **An admission is checked and reserved at the end of its round trip**, in
+  one step.
+- **C asks only clusters its ledger predicts fit.** If all refuse, it tries
+  preemption.
+- **Correction is B's alone.** The spec gives C no correction loop; its
+  withdrawals cover stockouts and failures.
+- **Removal doesn't drain.** Only preemption drains. Scale-down, correction
+  and withdrawal delete pods at once. A preempted replica's pending pods hold
+  nothing, so they're deleted when its drain starts.
+- **A recovering replica's GPUs are stranded until its pods all bind**, then
+  loading, rather than loading throughout (see Replica lifecycle).
+- **Recreated pods appear at once**, without the creation delay: a controller
+  on the cluster recreates them.
+- **C's reserved but unbound GPUs count as idle**, since nothing holds them,
+  but not as free for idle-while-waiting, since nothing else can use them.
+- **Time to first serving is over replicas that served.** A scheduler that
+  starves more replicas can look faster, so read it with never served and
+  removed unserved. A replica that's removed while it waits isn't served, but
+  isn't wanted any more either, so it counts in neither the percentiles nor
+  never served.
+- **The pass debounce doesn't restart.** The first trigger schedules a pass 5
+  seconds later, and triggers before then join it. Triggers during a pass
+  (C's take time) schedule one more after it.
+- **A pass skips replicas like one that couldn't be placed.** Once a replica
+  of a shape and priority fits nowhere and can't preempt, the rest of that
+  shape and priority are skipped for the pass, since nothing in the pass gives
+  them more room.
+- **Oversubscription is per GPU kind**, so neither kind's demand dwarfs the
+  other's. Post-training demand comes on top.
+- **Demand parameters the spec leaves open:** catalog weights (in
+  `workload.CATALOG`), a 30/40/30 production/standard/dev mix, the replica
+  walk's bounds, a 10-minute post-training cold start, a 12-hour warm-up, and
+  initial deployments arriving over an hour.
+- **Stockouts** alternate a mean 12 hours of full supply with a mean 4 hours
+  of a quarter to three quarters of `max_nodes`. In the autoscaled scenarios
+  every pool of 12 or more nodes autoscales from a quarter of its nodes.
+- **Failed nodes still count** toward their pool's node count, and the
+  autoscaler doesn't replace them.
+- **Node choice ties are deterministic**, where kube-scheduler breaks them at
+  random.
+
+## Explicit simplifications
+
+- No namespace quotas (goal 3) or status and explanations (goal 6).
+- No CPU or memory. Pods claim GPUs only.
+- One GPU kind per pool, and no topology below the pool.
+- Cluster labels and selectors, cache footprints and taints aren't modelled.
+  Every pool of the right GPU kind is eligible.
+- Routing and traffic aren't modelled, beyond the fixed drain period.
+- Pods bind one per second per cluster. Nothing else on a cluster takes time,
+  except provisioning and the round trips and delays above.
+- Clusters never fail as a whole, and the fleet's view of a cluster is never
+  lost, only late.
+
+## Adding variant A
+
+Variant A drives the real `schedule()` in
+`functions/compose-model-deployment/function/scheduling.py`. It plugs in as a
+`fleet.Scheduler` registered in `run.SCHEDULERS`, without changes to the core:
+
+- Every wanted replica starts Waiting in the fleet. For A that's unmet demand.
+  A reconcile assigns the deployment's Waiting replicas to the clusters and
+  pools `schedule()` returns, with `Fleet.assign`, which applies the creation
+  delay. Placement is then permanent: A never unassigns, so a replica whose pods
+  can't bind stays Assigned.
+- `wanted` and `published` are A's triggers. Each schedules a reconcile of the
+  deployments that want more replicas, after a delay drawn from the random
+  stream `SCHEDULERS` hands it. Reconciles of different deployments read the
+  same state independently, so they can double-book.
+- A reconcile builds `schedule()`'s inputs from `Cluster.view`, which lags the
+  live state, and the fleet's replicas. A pool's `nodesByFreeDevices` comes
+  from `PoolView.free`, `observedNodes` and `nodes` from `observed_nodes` and
+  `max_nodes`, and `lastAllocationTime` from the bind times of the pods in
+  `PoolView.held`. A replica's `ModelPodsScheduled` condition and per-pool
+  `lastAllocationTime` come from its pods.
+- `scale_down` applies `schedule()`'s rule, `pods_lost` calls
+  `Fleet.recreate`, and `scale_up_failed` does nothing.
+
+`schedule()` imports the generated models in `schemas/python` and the
+function's own `function` package. That's why the simulator's type check and
+tests run against a venv of their own (`fleetsimVenv` in `nix/checks.nix`, and
+the venvs in `nix/apps.nix`): adding `compose-model-deployment` to those makes
+both importable, without the rest of `hack/` needing them.

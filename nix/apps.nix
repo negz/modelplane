@@ -298,9 +298,10 @@
 
   # Run the composition functions' unit tests outside the sandbox, against the
   # same virtualenvs nix flake check uses. With no function named it runs every
-  # function's tests, each in a pytest session of its own because every
-  # function's package is named `function`. Arguments after the function name
-  # go to pytest, e.g. nix run .#test -- compose-usages -k namespace.
+  # function's tests, then the fleet simulator's (see fleetsim below), each in
+  # a pytest session of its own because every function's package is named
+  # `function`. Arguments after the function name go to pytest, e.g. nix run
+  # .#test -- compose-usages -k namespace, or nix run .#test -- fleetsim.
   test =
     {
       pythonSet,
@@ -314,13 +315,14 @@
           pytest = [ ];
         };
       }) functionNames;
+      fleetsimVenv = pythonSet.mkVirtualEnv "fleetsim-env" { pytest = [ ]; };
       cases = pkgs.lib.concatMapStrings (v: ''
-        ${v.name}) python=${v.venv}/bin/python ;;
+        ${v.name}) python=${v.venv}/bin/python tests=functions/${v.name}/tests ;;
       '') venvs;
     in
     {
       type = "app";
-      meta.description = "Run the composition functions' unit tests";
+      meta.description = "Run the composition functions' and fleet simulator's unit tests";
       program = pkgs.lib.getExe (
         pkgs.writeShellApplication {
           name = "modelplane-test";
@@ -328,16 +330,17 @@
           inheritPath = false;
           text = ''
             run() {
-              local fn="$1" python
+              local fn="$1" python tests
               shift
               case "$fn" in
                 ${cases}
+                fleetsim) python=${fleetsimVenv}/bin/python tests=hack/fleetsim/tests ;;
                 *)
                   echo "no such function: $fn" >&2
                   return 2
                   ;;
               esac
-              "$python" -m pytest "functions/$fn/tests" "$@"
+              "$python" -m pytest "$tests" "$@"
             }
 
             if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
@@ -349,7 +352,7 @@
             # a function's. That's a failure only if no function ran any.
             failed=()
             ran=false
-            for fn in ${pkgs.lib.concatStringsSep " " functionNames}; do
+            for fn in ${pkgs.lib.concatStringsSep " " functionNames} fleetsim; do
               code=0
               run "$fn" "$@" || code=$?
               case "$code" in
@@ -366,6 +369,28 @@
               echo "no tests ran" >&2
               exit 5
             fi
+          '';
+        }
+      );
+    };
+
+  # Run the fleet scheduling simulator (see hack/fleetsim/README.md), e.g.
+  # nix run .#fleetsim -- --scenario baseline --variant B C.
+  fleetsim =
+    { pythonSet }:
+    let
+      venv = pythonSet.mkVirtualEnv "fleetsim-run-env" { };
+    in
+    {
+      type = "app";
+      meta.description = "Run the fleet scheduling simulator";
+      program = pkgs.lib.getExe (
+        pkgs.writeShellApplication {
+          name = "modelplane-fleetsim";
+          runtimeInputs = [ venv ];
+          inheritPath = false;
+          text = ''
+            exec python -m hack.fleetsim "$@"
           '';
         }
       );
