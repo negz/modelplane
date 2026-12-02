@@ -45,18 +45,22 @@ class Variant:
     # Whether clusters bind pending pods by priority, or None for the
     # variant's default in POD_PRIORITY.
     pod_priority: bool | None = None
+    # Variant A: reconciles running at once, and how long each takes.
+    reconcile_workers: int = 100
+    reconcile_duration: float = 3.0
 
 
-# Builds a variant's scheduler, given its own random stream.
-SchedulerFactory = collections.abc.Callable[[engine.Sim, fleet.Fleet, Variant, random.Random], fleet.Scheduler]
+# Builds a variant's scheduler.
+SchedulerFactory = collections.abc.Callable[[engine.Sim, fleet.Fleet, Variant], fleet.Scheduler]
 
 
-def _today(sim: engine.Sim, f: fleet.Fleet, _: Variant, rng: random.Random) -> fleet.Scheduler:
-    """Variant A, which has no toggles of its own."""
-    return today.Today(sim, f, today.Config(), rng)
+def _today(sim: engine.Sim, f: fleet.Fleet, variant: Variant) -> fleet.Scheduler:
+    """Variant A."""
+    config = today.Config(workers=variant.reconcile_workers, reconcile_duration=variant.reconcile_duration)
+    return today.Today(sim, f, config)
 
 
-def _central(sim: engine.Sim, f: fleet.Fleet, variant: Variant, _: random.Random, *, confirm: bool) -> fleet.Scheduler:
+def _central(sim: engine.Sim, f: fleet.Fleet, variant: Variant, *, confirm: bool) -> fleet.Scheduler:
     """Variant B, or C if confirm."""
     config = central.Config(
         confirm=confirm, priority=variant.priority, correction=variant.correction, observe_pods=variant.observe_pods
@@ -97,7 +101,7 @@ def simulate(scenario: scenarios.Scenario, variant: Variant, seed: int) -> dict[
                     p, scenario.node_mtbf, horizon, rng(f"failures/{spec.name}/{p.name}")
                 ):
                     sim.at(t, functools.partial(c.fail, p.name, slot, repair))
-    f.scheduler = SCHEDULERS[variant.name](sim, f, variant, rng("scheduler"))
+    f.scheduler = SCHEDULERS[variant.name](sim, f, variant)
 
     gpus_by_kind: dict[str, int] = {}
     for spec in scenario.clusters:

@@ -169,17 +169,31 @@ Each implements `fleet.Scheduler`, and `run.SCHEDULERS` names them.
 
 **A: today.** Each deployment schedules its own replicas by calling
 `schedule()` from compose-model-deployment, unchanged, with the objects that
-function would read. A deployment reconciles when its desired replicas change,
-and whenever any cluster's published view changes while it has replicas it
-couldn't place. Each reconcile starts after its own delay, drawn uniformly from
-0 to 30 seconds. A deployment triggered while it has a reconcile queued joins
-it, and one triggered while its reconcile runs reconciles again after.
+function would read. Reconciles come from a work queue, as in Crossplane 2.4,
+whose required-resource watches enqueue every ModelDeployment when any
+InferenceCluster or ModelReplica changes. So every deployment is queued when
+any cluster's published status changes, which is also when replicas' statuses
+change, and when any ModelReplica is created or deleted. A deployment is queued
+alone when its desired replicas change. A deployment already queued isn't
+queued twice, and one queued while it's being reconciled is queued again once
+that reconcile ends. A pool of workers (`--reconcile-workers`, 100) takes
+deployments from the queue oldest first.
 
 A reconcile reads a snapshot when it starts: an InferenceCluster per cluster,
 built from its published view, and a ModelReplica per placed replica. It hands
-them and the ModelDeployment to `schedule()`, and 3 seconds later applies the
-result: it deletes the replicas `schedule()` dropped, and creates a
-ModelReplica for each new candidate. Reconciles of different deployments that
+them and the ModelDeployment to `schedule()`, and 3 seconds later
+(`--reconcile-duration`) applies the result: it deletes the replicas
+`schedule()` dropped, and creates a ModelReplica for each new candidate.
+
+Most reconciles change nothing, and calling `schedule()` is most of what a run
+costs, so A skips the call where its result is certain, though the reconcile
+still holds a worker for its duration. `schedule()` keeps every placed replica,
+since no cluster or pool ever goes away, so a deployment with as many placed
+replicas as it wants gets back what it has. And it places a replica only where
+each engine's largest pod fits some node of a pool, and all its pods fit the
+pool's free GPUs, both against capacity no greater than the cluster
+publishes, so where no cluster's published capacity has that, it places
+nothing. Reconciles of different deployments that
 overlap read the same snapshot, so they can place onto the same free GPUs. A
 created replica's pods appear on its cluster after the creation delay, and the
 cluster binds them by its own node choice. Nothing preempts, corrects or moves
@@ -314,16 +328,16 @@ Where the spec was silent or ambiguous, the simulator does the following.
   replica it couldn't place, only `spec.replicas`, so a new candidate takes the
   oldest Waiting replica.
 - **A's reconcile takes 3 seconds** from reading its snapshot to its writes,
-  for a function call and its applies. The spec has reconciles run
-  concurrently but gives no duration. This window is what lets two
-  deployments place onto the same GPUs, so A's overcommitment scales with it.
+  as the spec defaults. This window, and how many reconciles overlap in it, is
+  what lets two deployments place onto the same GPUs, so A's overcommitment
+  depends on it and on the worker count.
+- **A's queue has no rate limit or resync.** Crossplane requeues on errors
+  with backoff and resyncs periodically; neither happens here.
 - **A's post-training jobs are deployments of one replica** until they finish.
   Modelplane has no equivalent of a job today.
-- **A reconciles on its deployment's and clusters' changes only.** In
-  Modelplane a change to any ModelReplica's status reconciles every
-  deployment too.
 - **A replica's status lags as a cluster's does**, by the observation lag,
-  though in Modelplane the two travel separately.
+  though in Modelplane the two travel separately. So a ModelReplica's status
+  changes when its cluster's does, and the same enqueue covers both.
 - **B's preemption is node-level, against its beliefs.** The spec has B use
   "the same predicted view" for preemption, and C be node-aware. B credits a
   victim's GPUs to the nodes it believes the victim's pods are on, which with

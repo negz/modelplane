@@ -14,7 +14,10 @@
 
 """Variant A: Modelplane's scheduler today, one deployment at a time.
 
-Each deployment reconciles on its own, as compose-model-deployment does. A
+Each deployment reconciles on its own, as compose-model-deployment does, from
+Crossplane's work queue: any change to an InferenceCluster or a ModelReplica
+enqueues every deployment, since each requires them all, and a change to a
+deployment enqueues it. A
 reconcile builds the objects compose-model-deployment reads, an
 InferenceCluster per cluster and a ModelReplica per placed replica, from what
 the control plane would have observed, and hands them to the real
@@ -26,10 +29,11 @@ The fleet's Waiting replicas are a deployment's unmet demand. Modelplane has
 no object for them, only spec.replicas, so a new candidate takes the oldest.
 """
 
+import collections
+import collections.abc
 import dataclasses
 import datetime
 import json
-import random
 import typing
 
 from function import cel, name, scheduling
@@ -99,27 +103,81 @@ _Status = tuple[bool, tuple[tuple[str, float], ...]]
 class Config:
     """How today's scheduler behaves."""
 
-    # A triggered reconcile starts after a delay drawn uniformly up to this.
-    max_delay: float = 30.0
+    # Reconciles running at once: Crossplane's --max-reconcile-rate.
+    workers: int = 100
     # From a reconcile reading its snapshot to applying its result, during which
     # other deployments' reconciles can't see the replicas it creates.
     reconcile_duration: float = 3.0
 
 
+class WorkQueue:
+    """Crossplane's work queue of deployments to reconcile, and the workers that drain it.
+
+    Like controller-runtime's queue, a deployment added while it's queued
+    isn't queued twice, and one added while it's being reconciled is queued
+    again once that reconcile ends. Workers take deployments oldest first.
+
+    A reconcile is process(deployment), called when a worker takes it, which
+    returns what to do when the reconcile ends, duration later.
+    """
+
+    def __init__(
+        self,
+        sim: engine.Sim,
+        workers: int,
+        duration: float,
+        process: collections.abc.Callable[[fleet.Deployment], collections.abc.Callable[[], None]],
+    ) -> None:
+        """Run process on deployments as they're added, at most workers at a time."""
+        self.sim = sim
+        self.workers = workers
+        self.duration = duration
+        self.process = process
+        self.queue: collections.deque[fleet.Deployment] = collections.deque()
+        self.queued: set[fleet.Deployment] = set()
+        self.running: set[fleet.Deployment] = set()
+        # Deployments added while they were being reconciled.
+        self.dirty: set[fleet.Deployment] = set()
+
+    def add(self, deployment: fleet.Deployment) -> None:
+        """Queue a deployment for a reconcile, unless it's queued already."""
+        if deployment in self.running:
+            self.dirty.add(deployment)
+            return
+        if deployment in self.queued:
+            return
+        self.queued.add(deployment)
+        self.queue.append(deployment)
+        self._dispatch()
+
+    def _dispatch(self) -> None:
+        """Start reconciles while there are deployments queued and workers free."""
+        while self.queue and len(self.running) < self.workers:
+            deployment = self.queue.popleft()
+            self.queued.discard(deployment)
+            self.running.add(deployment)
+            finish = self.process(deployment)
+            self.sim.after(self.duration, lambda d=deployment, f=finish: self._done(d, f))
+
+    def _done(self, deployment: fleet.Deployment, finish: collections.abc.Callable[[], None]) -> None:
+        """A reconcile ended: apply it, and queue its deployment again if it changed meanwhile."""
+        self.running.discard(deployment)
+        finish()
+        if deployment in self.dirty:
+            self.dirty.discard(deployment)
+            self.add(deployment)
+        self._dispatch()
+
+
 class Today:
     """Variant A: every deployment schedules its own replicas with compose-model-deployment's scheduler."""
 
-    def __init__(self, sim: engine.Sim, f: fleet.Fleet, config: Config, rng: random.Random) -> None:
-        """Schedule f's replicas, drawing reconcile delays from rng."""
+    def __init__(self, sim: engine.Sim, f: fleet.Fleet, config: Config) -> None:
+        """Schedule f's replicas."""
         self.sim = sim
         self.fleet = f
         self.config = config
-        self.rng = rng
-        # Deployments with a reconcile waiting to start.
-        self.queued: set[fleet.Deployment] = set()
-        # Deployments with a reconcile running, and those triggered while it runs.
-        self.running: set[fleet.Deployment] = set()
-        self.rerun: set[fleet.Deployment] = set()
+        self.queue = WorkQueue(sim, config.workers, config.reconcile_duration, self._reconcile)
         # The ModelReplica of each placed replica, without its status, by replica id.
         self.replicas: dict[int, mrv1alpha1.ModelReplica] = {}
         # Each placed replica's ModelReplica with its status, and what its status was built from.
@@ -131,7 +189,7 @@ class Today:
 
     def wanted(self, replica: fleet.Replica) -> None:
         """A deployment wants another replica, so it reconciles."""
-        self._trigger(replica.deployment)
+        self.queue.add(replica.deployment)
 
     def scale_down(self, deployment: fleet.Deployment, n: int) -> list[fleet.Replica]:
         """Drop unmet demand now, newest first, and reconcile to drop placed replicas.
@@ -140,22 +198,27 @@ class Today:
         spec.replicas drops one at once. A placed replica goes only once a
         reconcile's schedule() drops it.
         """
-        self._trigger(deployment)
+        self.queue.add(deployment)
         waiting = sorted(
             (r for r in deployment.replicas if r.id not in self.replicas), key=lambda r: (-r.wanted_at, -r.id)
         )
         return waiting[:n]
 
     def removed(self, replica: fleet.Replica) -> None:
-        """Forget a removed replica."""
-        self.replicas.pop(replica.id, None)
+        """Forget a removed replica. Deleting its ModelReplica reconciles every deployment."""
         self.observed.pop(replica.id, None)
+        if self.replicas.pop(replica.id, None) is not None:
+            self._enqueue_all()
 
     def published(self, cluster: kube.Cluster, old: kube.ClusterView, new: kube.ClusterView) -> None:  # noqa: ARG002  # Any status change reconciles every deployment.
-        """A cluster's status changed, so every deployment that wants more replicas reconciles."""
-        for d in self.fleet.deployments:
-            if any(r.state == fleet.State.WAITING for r in d.replicas):
-                self._trigger(d)
+        """A cluster's status changed, so every deployment reconciles.
+
+        A replica's status changes when its pods bind, which its cluster's
+        status shows at the same time, so this covers ModelReplica status
+        changes too.
+        """
+        if _status(old) != _status(new):
+            self._enqueue_all()
 
     def pods_lost(self, replica: fleet.Replica, pods: list[kube.Pod]) -> None:
         """The cluster recreates a replica's lost pods on the same pools."""
@@ -166,41 +229,64 @@ class Today:
 
     # Reconciles.
 
-    def _trigger(self, deployment: fleet.Deployment) -> None:
-        """Reconcile a deployment after a random delay, unless it's going to already.
+    def _enqueue_all(self) -> None:
+        """Queue every deployment, as a change to a resource they all require does."""
+        for d in self.fleet.deployments:
+            self.queue.add(d)
 
-        Like a controller's work queue, a deployment triggered while its
-        reconcile runs reconciles again once that one ends.
+    def _reconcile(self, deployment: fleet.Deployment) -> collections.abc.Callable[[], None]:
+        """Schedule a deployment against a snapshot of the fleet, and return how to apply the result.
+
+        schedule() keeps every placed replica, since no cluster or pool goes
+        away, then adds or drops replicas to meet spec.replicas. So a
+        deployment with as many placed replicas as it wants, or whose next
+        replica no cluster's published capacity could hold, gets back what it
+        has. That's settled without calling schedule(), which is most of what
+        a run costs, but the reconcile still takes a worker for its duration.
         """
-        if deployment in self.running:
-            self.rerun.add(deployment)
-            return
-        if deployment in self.queued:
-            return
-        self.queued.add(deployment)
-        self.sim.after(self.rng.uniform(0, self.config.max_delay), lambda: self._reconcile(deployment))
-
-    def _reconcile(self, deployment: fleet.Deployment) -> None:
-        """Schedule a deployment against a snapshot of the fleet, and apply the result when done."""
-        self.queued.discard(deployment)
         if deployment.ended:
-            return
+            return lambda: None
         self.fleet.count("reconciles")
+        placed = {_name(self.replicas[r.id]): r for r in deployment.replicas if r.id in self.replicas}
+        if len(placed) == deployment.desired or (
+            len(placed) < deployment.desired and not self._could_place(deployment)
+        ):
+            return lambda: None
         observed = [self._observed(r) for r in self.fleet.replicas.values() if r.id in self.replicas]
         candidates = scheduling.schedule(self._deployment(deployment), self._clusters(), observed)
         keep = {name.replica(deployment.name, c) for c in candidates}
-        placed = {_name(self.replicas[r.id]): r for r in deployment.replicas if r.id in self.replicas}
         drop = [r for n, r in placed.items() if n not in keep]
         new = [c for c in candidates if name.replica(deployment.name, c) not in placed]
-        self.running.add(deployment)
-        self.sim.after(self.config.reconcile_duration, lambda: self._finish(deployment, drop, new))
+        return lambda: self._finish(deployment, drop, new)
+
+    def _could_place(self, deployment: fleet.Deployment) -> bool:
+        """Whether some cluster's published capacity could hold another of a deployment's replicas.
+
+        schedule() places pods against each pool's published free devices,
+        plus the nodes it could add, less what it charges unsettled replicas.
+        A replica it places has each engine on one pool with a node holding
+        its largest pod and room in all for all its pods. So if no cluster's
+        published capacity has that, schedule() places nothing.
+        """
+        shape = deployment.shape
+        for c in self.fleet.clusters:
+            pools = []
+            for p in c.view.pools:
+                if p.gpu_kind != shape.gpu_kind:
+                    continue
+                free = [f for _, f in p.free] + [p.gpus_per_node] * max(p.max_nodes - p.observed_nodes, 0)
+                pools.append(free)
+            if all(
+                any(f and max(f) >= max(pods) and sum(f) >= sum(pods) for f in pools) for pods in shape.engine_pods()
+            ):
+                return True
+        return False
 
     def _finish(self, deployment: fleet.Deployment, drop: list[fleet.Replica], new: list[scheduling.Candidate]) -> None:
-        """Delete the replicas a reconcile dropped, and create one for each new candidate from unmet demand."""
-        self.running.discard(deployment)
-        if deployment in self.rerun:
-            self.rerun.discard(deployment)
-            self._trigger(deployment)
+        """Delete the replicas a reconcile dropped, and create one for each new candidate from unmet demand.
+
+        Creating or deleting a ModelReplica reconciles every deployment.
+        """
         if deployment.ended:
             return
         for replica in drop:
@@ -214,6 +300,8 @@ class Today:
             pools = [e.members[0].pool for e in candidate.engines]
             self.fleet.assign(replica, clusters[candidate.name], pools)
             self.replicas[replica.id] = _replica(deployment, candidate)
+        if new:
+            self._enqueue_all()
 
     # What a reconcile reads.
 
@@ -353,6 +441,13 @@ class Today:
         )
         self.observed[replica.id] = (key, observed)
         return observed
+
+
+def _status(view: kube.ClusterView) -> tuple:
+    """What an InferenceCluster built from a view shows: each pool's free GPU histogram, node counts and last bind."""
+    return tuple(
+        (p.name, tuple(sorted(f for _, f in p.free)), p.observed_nodes, p.max_nodes, p.last_bound) for p in view.pools
+    )
 
 
 def _replica(deployment: fleet.Deployment, candidate: scheduling.Candidate) -> mrv1alpha1.ModelReplica:
