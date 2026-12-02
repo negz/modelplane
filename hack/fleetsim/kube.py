@@ -115,8 +115,10 @@ class PoolView:
     observed_nodes: int
     # (name, free GPUs) of each ready node, in slot order. Never negative.
     free: tuple[tuple[str, int], ...]
-    # Pods holding GPUs on the pool's ready nodes: bound or pinned.
-    held: frozenset[int]
+    # Pods holding GPUs on the pool's ready nodes, bound or pinned, by id, and
+    # the node each is on. Modelplane's cluster agent doesn't publish this
+    # today, only a histogram of free devices.
+    held: dict[int, str]
     # When a pod last bound to one of the pool's nodes, or None if none has.
     last_bound: float | None
 
@@ -446,7 +448,7 @@ class Cluster:
                     max_nodes=pool.max_nodes,
                     observed_nodes=len(pool.nodes),
                     free=tuple((n.name, max(n.free(), 0)) for n in ready),
-                    held=frozenset(p.id for n in ready for p in n.pods + n.pinned),
+                    held={p.id: n.name for n in ready for p in n.pods + n.pinned},
                     last_bound=pool.last_bound,
                 )
             )

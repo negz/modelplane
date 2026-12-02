@@ -77,8 +77,10 @@ binds a replica's pending pods all at once, or none of them. A pod pinned to a
 node holds that node's GPUs from the moment it's pinned, and binds only there.
 
 Each cluster publishes a view of its pools: each ready node's free GPUs, the
-pool's node count (ready or not) and maximum, and which pods hold GPUs. A view
-reaches the fleet 15 seconds after the state it shows.
+pool's node count (ready or not) and maximum, and which pods hold GPUs on which
+nodes. A view reaches the fleet 15 seconds after the state it shows. Modelplane
+publishes only a histogram of free devices per pool today; A reads only what
+that histogram would say, and B reads where pods are only with `observe_pods`.
 
 The autoscaler looks at an autoscaled pool every 10 seconds while it has
 pending pods that aren't pinned to a node. Like cluster-autoscaler, it counts
@@ -178,22 +180,33 @@ runs 5 seconds after anything that could let one fit: a replica starts
 waiting, or a published view shows more room. It takes replicas in priority
 order, then oldest first. It judges fit against a ledger: each node's free GPUs
 from the published view, less its own pods the view doesn't show yet (an
-assume cache), each charged to the node it predicted the pod would land on.
-It predicts as Modelplane does today: each pod on the node with the most free
-GPUs, smallest pods first. A pool's nodes it could still add count as empty
-nodes. Of the clusters a replica fits, it takes the one hosting the fewest of
-its deployment's replicas, then the first by name. The cluster then binds the
-pods by its own node choice.
+assume cache), each charged to the node it believes the pod is on. Until the
+view shows where a pod bound, B believes it's where B predicted. It predicts as
+Modelplane does today: each pod on the node with the most free GPUs, smallest
+pods first. Once the view shows where a pod bound, B believes that, as
+kube-scheduler's assume cache does, unless `--no-observe-pods` leaves it
+believing its prediction. A pool's nodes it could still add count as empty
+nodes, except while the pool's autoscaler backs off from a failed scale-up,
+which B hears about as C does. Of the clusters a replica fits, it takes the one
+hosting the fewest of its deployment's replicas, then the first by name. The
+cluster then binds the pods by its own node choice.
 
 If a replica fits nowhere, B looks for strictly lower priority replicas whose
 removal would make it fit one cluster. It credits each victim's GPUs back to
-the nodes it predicted the victim's pods are on. It takes victims lowest
-priority first, then the most recently started (one not serving counts as most
-recent), until the replica fits, then spares each victim it can, most valuable
-first. Of the clusters where that works, it takes the one with the lowest
-priority victims, then the fewest. Victims drain, then wait again with their
-original arrival times. Meanwhile the preemptor holds the GPUs in the ledger,
-and is assigned to that cluster once its victims are gone.
+where its ledger counts them: the node it believes a pod the view shows is on,
+or where the ledger charged a pod the view doesn't show. It takes victims
+lowest priority first, then the most recently started (one not serving counts
+as most recent), until the replica fits, then spares each victim it can, most
+valuable first. Of the clusters where that works, it takes the one with the
+lowest priority victims, then the fewest. Victims drain, then wait again with
+their original arrival times.
+
+The preemptor holds the nodes its placement used. B gives held nodes to no
+other replica: in the ledger they have no free GPUs, which also stands for the
+preemptor's pods, so it isn't charged on top of its victims. Once the victims
+have drained, B assigns the preemptor to the held nodes, as its prediction. The
+hold lasts until the view no longer shows the victims' pods, so the preemptor's
+pods aren't charged against GPUs the view still shows the victims holding.
 
 A replica that isn't fully bound 15 minutes after it was placed, or after it
 lost pods, is taken off its cluster to wait again. That's a correction.
@@ -281,14 +294,19 @@ Where the spec was silent or ambiguous, the simulator does the following.
 - **A replica's status lags as a cluster's does**, by the observation lag,
   though in Modelplane the two travel separately.
 - **B's preemption is node-level, against its beliefs.** The spec has B use
-  "the same predicted view" for preemption, and C be node-aware. B's predicted
-  view is per node, so B credits a victim's GPUs to the nodes it predicted the
-  victim's pods are on, which may not be where the cluster bound them. C's
-  ledger knows where its pods are pinned, and its cluster decides against live
-  nodes. The other reading, crediting victims to each pool's total free GPUs,
-  can't see fragmentation at all, and makes B a strawman.
-- **B assigns a preemptor without rechecking fit** once its victims are gone,
-  so its belief about where they were is what decides.
+  "the same predicted view" for preemption, and C be node-aware. B credits a
+  victim's GPUs to the nodes it believes the victim's pods are on, which with
+  `observe_pods` is where the view shows them, and otherwise may not be where
+  the cluster bound them. C's cluster decides against live nodes. Crediting
+  victims to each pool's total free GPUs instead can't see fragmentation at
+  all, and makes B a strawman.
+- **B's beliefs can't exceed a node's size.** Without `observe_pods`, a credit
+  to a node B wrongly believes a victim is on could leave it believing the node
+  has more free GPUs than it holds, so B caps each node at its size.
+- **B holds whole nodes for a preemptor**, including GPUs on them the
+  preemptor doesn't need, which is the plain reading of "gives those nodes to
+  no one else". B assigns the preemptor to them without rechecking fit once
+  its victims are gone, so its belief about where they were decides.
 - **Every variant pays the 15-second creation delay** the spec gives A, since
   B and C also create a ModelReplica that becomes pods. C's reservation holds
   the GPUs from admission.

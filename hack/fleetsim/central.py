@@ -21,16 +21,19 @@ cluster last published them, less the pods of the scheduler's own placements
 that the published view doesn't show yet (an assume cache, as kube-scheduler
 keeps), each charged to the node the scheduler believes it's on. Both rank the
 clusters a replica fits on by how few of its deployment's replicas they host,
-then by name.
+then by name. Both stop counting on a pool growing while its autoscaler backs
+off from a failed scale-up.
 
 They differ in how they commit a placement, and so in what they believe.
 
 B (predicted) assigns the replica to the best cluster and pools, and leaves
-binding to the cluster's scheduler. It believes each pod is on the node it
-predicted, the way Modelplane's scheduler predicts today, but the cluster may
-bind it elsewhere. Its preemption credits victims' GPUs back to the nodes it
-believes they're on. A replica whose pods don't all bind within the correction
-timeout is taken off its cluster to wait again.
+binding to the cluster's scheduler. Until the view shows where a pod bound, B
+believes it's on the node B predicted, the way Modelplane's scheduler predicts
+today, but the cluster may bind it elsewhere. Once the view shows where it
+bound, B believes that, unless observe_pods is off. Its preemption credits
+victims' GPUs back to the nodes it believes they're on, and holds the nodes it
+frees for the preemptor. A replica whose pods don't all bind within the
+correction timeout is taken off its cluster to wait again.
 
 C (confirmed) asks the best cluster to admit the replica. The cluster checks
 its live nodes and either pins every pod to a node, holding the GPUs, or
@@ -58,18 +61,31 @@ class Config:
     priority: bool = True
     # Variant B: take a replica whose pods haven't all bound within the timeout off its cluster.
     correction: bool = True
+    # Variant B: believe the node the view shows a pod bound to, rather than the one predicted.
+    observe_pods: bool = True
     correction_timeout: float = 15 * 60.0
     debounce: float = 5.0
     admission_rtt: float = 5.0
 
 
 @dataclasses.dataclass
-class Nomination:
-    """A replica waiting on a cluster for its preemption victims to drain. Variant B only."""
+class Hold:
+    """The nodes a preempting replica holds on a cluster, freed by its victims. Variant B only.
+
+    The scheduler gives the held nodes to no other replica. Once the victims
+    have drained it assigns the preemptor to them, and holds them until the
+    view no longer shows the victims' pods there.
+    """
 
     cluster: kube.Cluster
     pools: list[str]
+    # The node of each engine's pods, as Shape.engine_pods lists them, or None
+    # for a node the pool could still add.
+    nodes: list[list[str | None]]
     victims: list[fleet.Replica]
+    # The ids of the victims' pods when they were preempted.
+    victim_pods: set[int]
+    assigned: bool = False
 
 
 @dataclasses.dataclass
@@ -90,8 +106,19 @@ class Slots:
         return self.names.index(name)
 
 
-# Each cluster's pools, by cluster name then pool name.
-Ledger = dict[str, dict[str, Slots]]
+@dataclasses.dataclass
+class Ledger:
+    """What the scheduler believes is free, and where it believes it counted each pod."""
+
+    # Each cluster's pools, by cluster name then pool name.
+    pools: dict[str, dict[str, Slots]]
+    # Each placed pod the ledger counts, by id: its pool and node index. For a
+    # pod the view shows, it's where the scheduler believes the view shows
+    # it. For one it doesn't, it's where the ledger charged it.
+    located: dict[int, tuple[str, int]]
+    # Each cluster's held nodes: (pool, node index).
+    held: dict[str, set[tuple[str, int]]]
+
 
 # A replica's placement on a cluster: each engine's pool and the node index of
 # each of its pods.
@@ -106,11 +133,12 @@ class Central:
         self.sim = sim
         self.fleet = f
         self.config = config
-        self.nominated: dict[int, Nomination] = {}
+        # Nodes held for preempting replicas, by preemptor id. Variant B only.
+        self.holds: dict[int, Hold] = {}
         self.corrections: dict[int, engine.Event] = {}
         # The node B predicted each of its pods would bind to, by pod id.
         self.predicted: dict[int, str | None] = {}
-        # When each (cluster, pool) may be counted on to grow again. Variant C only.
+        # When each (cluster, pool) may be counted on to grow again.
         self.growth_blocked: dict[tuple[str, str], float] = {}
         self._scheduled: engine.Event | None = None
         self._running = False
@@ -136,7 +164,7 @@ class Central:
 
     def removed(self, replica: fleet.Replica) -> None:
         """Forget a removed replica."""
-        self.nominated.pop(replica.id, None)
+        self.holds.pop(replica.id, None)
         timer = self.corrections.pop(replica.id, None)
         if timer is not None:
             timer.cancel()
@@ -183,17 +211,16 @@ class Central:
         self.fleet.recreate(replica, pods, pins)
 
     def scale_up_failed(self, cluster: kube.Cluster, pool: kube.Pool) -> None:
-        """Withdraw C's admissions that counted on nodes the pool won't get. B ignores this.
+        """Stop counting on a pool growing until its autoscaler's backoff ends, and withdraw C's admissions.
 
-        Replicas keep their admissions in the order they were admitted, while
-        the nodes the pool has, or is provisioning, have room for them. Until
-        the autoscaler's backoff ends the scheduler and the cluster stop
-        counting on the pool growing.
+        C's cluster keeps the admissions that counted on the pool growing in the
+        order it made them, while the nodes the pool has, or is provisioning,
+        have room for them. It withdraws the rest. B's replicas stay assigned.
         """
-        if not self.config.confirm:
-            return
         self.growth_blocked[(cluster.name, pool.name)] = pool.backoff_until
         self.sim.at(max(pool.backoff_until, self.sim.now), self._trigger)
+        if not self.config.confirm:
+            return
 
         room = [max(n.free(), 0) for n in pool.ready()]
         room += [pool.gpus_per_node for n in pool.nodes if n.state == kube.NodeState.PROVISIONING]
@@ -238,7 +265,8 @@ class Central:
 
         Once a replica of a shape and priority fits nowhere and can't preempt,
         the pass skips the rest of that shape and priority: nothing the pass
-        does gives them more room.
+        does gives them more room. A replica holding nodes isn't skipped, since
+        it needs only its victims gone.
         """
         self.fleet.count("passes")
         ledger = self._ledger()
@@ -247,18 +275,20 @@ class Central:
         queue = self._queue(tried)
         while queue:
             replica = queue.pop(0)
-            key = (replica.deployment.shape, replica.deployment.priority)
-            if replica.state != fleet.State.WAITING or key in hopeless:
+            if replica.state != fleet.State.WAITING:
                 continue
             tried.add(replica.id)
 
-            nomination = self.nominated.get(replica.id)
-            if nomination is not None:
-                if all(v.state != fleet.State.DRAINING or v.removed_at is not None for v in nomination.victims):
-                    del self.nominated[replica.id]
-                    self._assign(replica, nomination.cluster, nomination.pools, ledger)
+            hold = self.holds.get(replica.id)
+            if hold is not None:
+                if all(v.state != fleet.State.DRAINING or v.removed_at is not None for v in hold.victims):
+                    hold.assigned = True
+                    self._assign(replica, hold.cluster, hold.pools, hold.nodes)
                 continue
 
+            key = (replica.deployment.shape, replica.deployment.priority)
+            if key in hopeless:
+                continue
             if self.config.confirm:
                 began = self.sim.now
                 placed = yield from self._admit(replica, ledger)
@@ -280,25 +310,32 @@ class Central:
             self._rerun = False
             self._trigger()
 
-    def _believed(self, pod: kube.Pod) -> str | None:
-        """The node the scheduler believes a pod is on: where B predicted it, or where C's cluster pinned it."""
-        if not self.config.confirm:
-            return self.predicted.get(pod.id)
-        node = pod.node or pod.pin
-        return node.name if node is not None else None
+    def _believed(self, pod: kube.Pod, shown: dict[int, str]) -> str | None:
+        """The node the scheduler believes a pod is on, given the nodes the views show pods on.
+
+        C believes where its cluster pinned the pod. B believes where the view
+        shows it, if it's there and observe_pods is on, else where B predicted it.
+        """
+        if self.config.confirm:
+            node = pod.node or pod.pin
+            return node.name if node is not None else None
+        if self.config.observe_pods and pod.id in shown:
+            return shown[pod.id]
+        return self.predicted.get(pod.id)
 
     def _ledger(self) -> Ledger:
-        """Each pool's free GPUs as published, less the scheduler's own pods the view doesn't show yet.
+        """Each pool's free GPUs as published, less the scheduler's own pods the view doesn't show yet, and held nodes.
 
-        Each such pod is charged to the node the scheduler believes it's on, if
-        that node has room for it, or else to the node with the most free GPUs.
-        A pod that fits nowhere isn't charged.
+        Each pod the view doesn't show is charged to the node the scheduler
+        believes it's on, if that node has room for it, or else to the node with
+        the most free GPUs. A pod that fits nowhere isn't charged. A preemptor's
+        pods on its held nodes aren't charged, since the hold stands for them.
         """
-        ledger: Ledger = {}
-        held: dict[str, set[int]] = {}
+        ledger = Ledger(pools={}, located={}, held={})
+        shown: dict[int, str] = {}
         for c in self.fleet.clusters:
-            ledger[c.name] = {}
-            held[c.name] = set()
+            ledger.pools[c.name] = {}
+            ledger.held[c.name] = set()
             for pool in c.view.pools:
                 names: list[str | None] = [name for name, _ in pool.free]
                 free = [f for _, f in pool.free]
@@ -306,48 +343,91 @@ class Central:
                     growth = max(pool.max_nodes - pool.observed_nodes, 0)
                     names += [None] * growth
                     free += [pool.gpus_per_node] * growth
-                ledger[c.name][pool.name] = Slots(names=names, free=free)
-                held[c.name] |= pool.held
+                ledger.pools[c.name][pool.name] = Slots(names=names, free=free)
+                shown |= pool.held
+
+        holds = self._holds(shown)
+        for hold in holds.values():
+            for pool, names in zip(hold.pools, hold.nodes, strict=True):
+                slots = ledger.pools[hold.cluster.name][pool]
+                ledger.held[hold.cluster.name] |= {(pool, i) for i in map(slots.index, names) if i is not None}
 
         assigned = [(r, r.cluster) for r in self.fleet.replicas.values() if r.cluster is not None]
         for replica, c in sorted(assigned, key=lambda rc: (rc[0].assigned_at or 0, rc[0].id)):
             for pod in sorted(replica.pods, key=lambda p: p.gpus):
-                if pod.id in held[c.name]:
+                slots = ledger.pools[c.name][pod.pool]
+                i = slots.index(self._believed(pod, shown))
+                if pod.id in shown and i is not None:
+                    ledger.located[pod.id] = (pod.pool, i)
+                if pod.id in shown or (replica.id in holds and (pod.pool, i) in ledger.held[c.name]):
                     continue
-                slots = ledger[c.name][pod.pool]
-                i = slots.index(self._believed(pod))
                 if i is None or slots.free[i] < pod.gpus:
                     i = fit.choose(slots.free, pod.gpus, fit.NodeChoice.LEAST_ALLOCATED)
                 if i is not None:
                     slots.free[i] -= pod.gpus
+                    ledger.located[pod.id] = (pod.pool, i)
 
-        for replica_id, nomination in self.nominated.items():
-            shape = self.fleet.replicas[replica_id].deployment.shape
-            for pool, pods in zip(nomination.pools, shape.engine_pods(), strict=True):
-                slots = ledger[nomination.cluster.name][pool]
-                for gpus in sorted(pods):
-                    i = fit.choose(slots.free, gpus, fit.NodeChoice.LEAST_ALLOCATED)
-                    if i is not None:
-                        slots.free[i] -= gpus
+        for preemptor_id, hold in holds.items():
+            self._apply(hold, self.fleet.replicas[preemptor_id], ledger)
         return ledger
+
+    def _apply(self, hold: Hold, preemptor: fleet.Replica, ledger: Ledger) -> None:
+        """Take a hold's nodes from the ledger.
+
+        A held node has no free GPUs for anyone else. Until the preemptor is
+        assigned, its pods on nodes the pool could add are charged as if
+        placed, since nothing else charges them.
+        """
+        for pool, names, pods in zip(hold.pools, hold.nodes, preemptor.deployment.shape.engine_pods(), strict=True):
+            slots = ledger.pools[hold.cluster.name][pool]
+            for name, gpus in zip(names, pods, strict=True):
+                i = slots.index(name)
+                if i is not None:
+                    slots.free[i] = 0
+                    ledger.held[hold.cluster.name].add((pool, i))
+                    continue
+                if hold.assigned:
+                    continue
+                i = fit.choose(slots.free, gpus, fit.NodeChoice.LEAST_ALLOCATED)
+                if i is not None:
+                    slots.free[i] -= gpus
+
+    def _holds(self, shown: dict[int, str]) -> dict[int, Hold]:
+        """The holds still in force, forgetting the rest.
+
+        A hold lasts while its preemptor waits for its victims, and once it's
+        assigned, until the view no longer shows the victims' pods.
+        """
+        for preemptor_id, hold in list(self.holds.items()):
+            preemptor = self.fleet.replicas[preemptor_id]
+            if not hold.assigned:
+                continue
+            if preemptor.state == fleet.State.WAITING or not hold.victim_pods & shown.keys():
+                del self.holds[preemptor_id]
+        return self.holds
 
     def _blocked(self, c: str, pool: str) -> bool:
         """Whether the scheduler and cluster mustn't count on a pool growing."""
         return self.sim.now < self.growth_blocked.get((c, pool), 0.0)
 
-    def _fits(self, replica: fleet.Replica, ledger: Ledger) -> list[tuple[kube.Cluster, Placement]]:
-        """The clusters the ledger predicts the replica fits on, best first, with its predicted placement on each.
+    def _fits(
+        self, replica: fleet.Replica, ledger: Ledger
+    ) -> list[tuple[kube.Cluster, Placement, dict[str, list[int]]]]:
+        """The clusters the ledger predicts the replica fits on, best first.
 
-        The prediction is today's: each pod on the node with the most free
-        GPUs, smallest pods first.
+        For each it returns the predicted placement and the pools' free GPUs
+        once it's placed. The prediction is today's: each pod on the node with
+        the most free GPUs, smallest pods first.
         """
         shape = replica.deployment.shape
         fits = []
         for c in self.fleet.clusters:
-            pools = {name: s.free for name, s in ledger[c.name].items() if c.pools[name].gpu_kind == shape.gpu_kind}
+            pools = {
+                name: s.free for name, s in ledger.pools[c.name].items() if c.pools[name].gpu_kind == shape.gpu_kind
+            }
             result = fit.place_replica(pools, shape.engine_pods(), fit.NodeChoice.LEAST_ALLOCATED, largest_first=False)
             if result is not None:
-                fits.append((c, result[0]))
+                fits.append((c, *result))
         return sorted(fits, key=lambda f: (self._load(replica.deployment, f[0]), f[0].name))
 
     def _load(self, deployment: fleet.Deployment, c: kube.Cluster) -> int:
@@ -355,30 +435,16 @@ class Central:
         placed = (fleet.State.ASSIGNED, fleet.State.STARTING, fleet.State.SERVING)
         return sum(1 for r in deployment.replicas if r.cluster is c and r.state in placed)
 
-    def _assign(
-        self,
-        replica: fleet.Replica,
-        c: kube.Cluster,
-        pools: list[str],
-        ledger: Ledger,
-        nodes: list[list[int]] | None = None,
-    ) -> None:
-        """Assign a replica to a cluster's pools, charging each pod to the ledger on the node B predicts.
+    def _assign(self, replica: fleet.Replica, c: kube.Cluster, pools: list[str], nodes: list[list[str | None]]) -> None:
+        """Assign a replica to a cluster's pools, predicting its pods land on nodes.
 
-        nodes are each engine's pods' node indices, as predicted. Without them
-        each pod is predicted to land on the node with the most free GPUs.
+        nodes are each engine's pods' nodes, as Shape.engine_pods lists them.
         """
         self.fleet.assign(replica, c, pools)
-        offset = 0
-        for e, engine_pods in enumerate(replica.deployment.shape.engine_pods()):
-            slots = ledger[c.name][pools[e]]
-            for p in sorted(range(len(engine_pods)), key=lambda p: engine_pods[p]):
-                gpus = engine_pods[p]
-                i = nodes[e][p] if nodes is not None else fit.choose(slots.free, gpus, fit.NodeChoice.LEAST_ALLOCATED)
-                self.predicted[replica.pods[offset + p].id] = None if i is None else slots.names[i]
-                if i is not None:
-                    slots.free[i] -= gpus
-            offset += len(engine_pods)
+        pods = iter(replica.pods)
+        for names in nodes:
+            for name in names:
+                self.predicted[next(pods).id] = name
         self._watch(replica)
 
     def _candidates(self, replica: fleet.Replica) -> dict[str, list[fleet.Replica]]:
@@ -398,8 +464,8 @@ class Central:
     ) -> list[tuple[kube.Cluster, Placement, list[fleet.Replica]]]:
         """For each cluster where preempting lower priority replicas makes a replica fit the ledger: where, and whom.
 
-        Each victim's GPUs are credited back to the nodes the scheduler
-        believes its pods are on. Clusters come best first: lowest priority
+        Each victim's GPUs are credited back to where the ledger counts its
+        pods, except on held nodes. Clusters come best first: lowest priority
         victims, then fewest.
         """
         shape = replica.deployment.shape
@@ -409,7 +475,7 @@ class Central:
             candidates = everyone.get(c.name, [])
             if not candidates:
                 continue
-            slots = {name: s for name, s in ledger[c.name].items() if c.pools[name].gpu_kind == shape.gpu_kind}
+            slots = {name: s for name, s in ledger.pools[c.name].items() if c.pools[name].gpu_kind == shape.gpu_kind}
 
             def place(
                 victims: list[fleet.Replica], c: kube.Cluster = c, slots: dict[str, Slots] = slots
@@ -417,12 +483,14 @@ class Central:
                 pools = {name: list(s.free) for name, s in slots.items()}
                 for victim in victims:
                     for pod in victim.pods:
-                        if pod.pool not in slots:
+                        where = ledger.located.get(pod.id)
+                        if where is None or where in ledger.held[c.name]:
                             continue
-                        i = slots[pod.pool].index(self._believed(pod))
-                        if i is not None:
-                            cap = c.pools[pod.pool].gpus_per_node
-                            pools[pod.pool][i] = min(pools[pod.pool][i] + pod.gpus, cap)
+                        pool, i = where
+                        # Without observe_pods, B may believe a pod the view
+                        # shows is on a node it isn't on. B knows each node's
+                        # size, so it never believes a node has more free.
+                        pools[pool][i] = min(pools[pool][i] + pod.gpus, c.pools[pool].gpus_per_node)
                 result = fit.place_replica(
                     pools, shape.engine_pods(), fit.NodeChoice.LEAST_ALLOCATED, largest_first=False
                 )
@@ -460,29 +528,35 @@ class Central:
         fits = self._fits(replica, ledger)
         if not fits:
             return False
-        c, placement = fits[0]
-        self._assign(replica, c, [pool for pool, _ in placement], ledger, [nodes for _, nodes in placement])
+        c, placement, trial = fits[0]
+        slots = ledger.pools[c.name]
+        nodes = [[slots[pool].names[i] for i in idx] for pool, idx in placement]
+        for pool, free in trial.items():
+            slots[pool].free = free
+        self._assign(replica, c, [pool for pool, _ in placement], nodes)
         return True
 
     def _preempt_predicted(self, replica: fleet.Replica, ledger: Ledger) -> bool:
-        """Preempt the victims that make a replica fit the ledger, and nominate it to their cluster.
+        """Preempt the victims that make a replica fit the ledger, and hold the nodes they free for it.
 
-        The replica is assigned there once its victims have drained, whether or
-        not it fits by then.
+        The replica is assigned to the held nodes once its victims have
+        drained, whether or not it fits them by then.
         """
         options = self._victim_options(replica, ledger)
         if not options:
             return False
         c, placement, victims = options[0]
+        hold = Hold(
+            cluster=c,
+            pools=[pool for pool, _ in placement],
+            nodes=[[ledger.pools[c.name][pool].names[i] for i in idx] for pool, idx in placement],
+            victims=victims,
+            victim_pods={p.id for v in victims for p in v.pods},
+        )
         for victim in victims:
             self.fleet.preempt(victim)
-        pools = [pool for pool, _ in placement]
-        self.nominated[replica.id] = Nomination(cluster=c, pools=pools, victims=victims)
-        for pool, pods in zip(pools, replica.deployment.shape.engine_pods(), strict=True):
-            for gpus in sorted(pods):
-                i = fit.choose(ledger[c.name][pool].free, gpus, fit.NodeChoice.LEAST_ALLOCATED)
-                if i is not None:
-                    ledger[c.name][pool].free[i] -= gpus
+        self.holds[replica.id] = hold
+        self._apply(hold, replica, ledger)
         return True
 
     # Variant C.
@@ -492,7 +566,7 @@ class Central:
 
         Returns whether the replica no longer needs placing: admitted, or gone.
         """
-        for c, _ in self._fits(replica, ledger):
+        for c, _, _ in self._fits(replica, ledger):
             self.fleet.count("admission_attempts")
             yield self.config.admission_rtt
             if replica.removed_at is not None or replica.state != fleet.State.WAITING:

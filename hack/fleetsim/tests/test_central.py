@@ -149,6 +149,8 @@ class ScheduleCase:
     reason: str
     # Variant C if set, else variant B.
     confirm: bool
+    # Whether B believes where the view shows pods bound.
+    observe_pods: bool
     node_choice: fit.NodeChoice
     clusters: dict[str, kube.Pool]
     # Pods the fleet doesn't know about, by cluster, which appear at the start.
@@ -167,6 +169,7 @@ SCHEDULE_CASES = [
         name="AssumeSamePass",
         reason="B charges its first placement to the ledger, so the second doesn't double-book the first cluster.",
         confirm=False,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={
             "a": _pool(cluster="a", ready=1, max_nodes=1, obtainable=1),
@@ -193,6 +196,7 @@ SCHEDULE_CASES = [
         name="AssumeNextPass",
         reason="B's ledger charges its own placements the view doesn't show yet, so a later pass doesn't double-book.",
         confirm=False,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={
             "a": _pool(cluster="a", ready=1, max_nodes=1, obtainable=1),
@@ -219,6 +223,7 @@ SCHEDULE_CASES = [
         name="PredictedMisfit",
         reason="B places against a stale view, so one replica can't bind, and correction takes it back in 15 minutes.",
         confirm=False,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={"a": _pool(cluster="a", ready=2, max_nodes=2, obtainable=2)},
         blockers={"a": [8]},
@@ -242,6 +247,7 @@ SCHEDULE_CASES = [
         name="ConfirmedRefusal",
         reason="C's cluster checks its live nodes, so it pins r1 where it fits and refuses r2 rather than strand it.",
         confirm=True,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={"a": _pool(cluster="a", ready=2, max_nodes=2, obtainable=2)},
         blockers={"a": [8]},
@@ -261,13 +267,15 @@ SCHEDULE_CASES = [
     ),
     # B predicts d1 on node 0, d2 on node 1 and d3 on node 0, but the cluster
     # packs d1 and d2 on node 0 and d3 on node 1. p arrives once they serve.
-    # B believes preempting d2 frees node 1, but it frees half of node 0. p is
-    # assigned once d2 has drained, and can't bind. d2, Waiting again, fits
-    # the half node it left, and takes it back.
+    # Not observing pods, B believes preempting d2 frees node 1, and holds it,
+    # but d2 frees half of node 0. p is assigned to node 1 once d2 has
+    # drained, and can't bind. Once the view shows d2 gone the hold ends, and
+    # d2, Waiting again, takes back the half node it left.
     ScheduleCase(
         name="PredictedPreemption",
-        reason="B chooses victims by where it predicted pods went, so on a packing cluster it frees the wrong node.",
+        reason="Without observing pods, B chooses victims by where it predicted they went, so it frees the wrong node.",
         confirm=False,
+        observe_pods=False,
         node_choice=MOST,
         clusters={"a": _pool(cluster="a", ready=2, max_nodes=2, obtainable=2)},
         blockers={},
@@ -292,6 +300,39 @@ SCHEDULE_CASES = [
             admission_refusals=0,
         ),
     ),
+    # The same fleet, but B believes the view, which shows d3 alone on node 1.
+    # Preempting d3 frees node 1, which B holds for p until d3 has drained at
+    # 1065s. p is assigned there at 1070s and binds at 1086s. d3 can't take
+    # node 1 back while it's held.
+    ScheduleCase(
+        name="ObservedPreemption",
+        reason="Observing where pods bound, B frees a whole node with one victim and holds it for the preemptor.",
+        confirm=False,
+        observe_pods=True,
+        node_choice=MOST,
+        clusters={"a": _pool(cluster="a", ready=2, max_nodes=2, obtainable=2)},
+        blockers={},
+        arrivals=[
+            (0, "d1", workload.medium(workload.H100, 4), workload.DEV),
+            (0, "d2", workload.medium(workload.H100, 4), workload.DEV),
+            (0, "d3", workload.medium(workload.H100, 4), workload.DEV),
+            (1000, "p", workload.large(workload.H100), workload.PRODUCTION),
+        ],
+        ends=[],
+        until=1200,
+        want=Outcome(
+            replicas={
+                "d1": (SERVING, "a", ["a/h100/0"]),
+                "d2": (SERVING, "a", ["a/h100/0"]),
+                "d3": (WAITING, None, []),
+                "p": (STARTING, "a", ["a/h100/1"]),
+            },
+            preemptions=1,
+            corrections=0,
+            withdrawals=0,
+            admission_refusals=0,
+        ),
+    ),
     # The cluster packs d1 and d2 on node 0 and d3 on node 1, and C knows it.
     # Preempting d3 frees node 1, so p is pinned there and binds once d3 has
     # drained at 1070s.
@@ -299,6 +340,7 @@ SCHEDULE_CASES = [
         name="ConfirmedPreemption",
         reason="C's cluster chooses victims against its live nodes, so it frees a whole node with one victim.",
         confirm=True,
+        observe_pods=True,
         node_choice=MOST,
         clusters={"a": _pool(cluster="a", ready=2, max_nodes=2, obtainable=2)},
         blockers={},
@@ -330,6 +372,7 @@ SCHEDULE_CASES = [
         name="VictimRemoved",
         reason="A preemption victim removed while draining no longer holds up the replica that preempted it.",
         confirm=False,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={"a": _pool(cluster="a", ready=1, max_nodes=1, obtainable=1)},
         blockers={},
@@ -354,6 +397,7 @@ SCHEDULE_CASES = [
         name="WithdrawnAdmission",
         reason="C's cluster withdraws an admission that counted on a node the autoscaler couldn't get.",
         confirm=True,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={"a": _pool(cluster="a", ready=0, max_nodes=2, obtainable=0)},
         blockers={},
@@ -375,6 +419,7 @@ SCHEDULE_CASES = [
         name="PartlyWithdrawn",
         reason="When the autoscaler gets some of the nodes it asked for, the earliest admissions keep them.",
         confirm=True,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={"a": _pool(cluster="a", ready=0, max_nodes=2, obtainable=1)},
         blockers={},
@@ -392,19 +437,126 @@ SCHEDULE_CASES = [
             admission_refusals=0,
         ),
     ),
+    # r1 is assigned against a node the pool could add. The autoscaler fails
+    # to add it at 31s, observably at 61s, and backs off until 331s. r2
+    # arrives at 100s, while B no longer counts on the pool growing.
     ScheduleCase(
-        name="StockoutIgnored",
-        reason="B doesn't hear about a failed scale-up, so its replica stays assigned until correction.",
+        name="StockoutBlocksGrowth",
+        reason="B hears about a failed scale-up, so it stops counting on the pool growing but leaves r1 assigned.",
         confirm=False,
+        observe_pods=True,
         node_choice=LEAST,
         clusters={"a": _pool(cluster="a", ready=0, max_nodes=2, obtainable=0)},
         blockers={},
-        arrivals=[(0, "r1", workload.large(workload.H100), workload.STANDARD)],
+        arrivals=[
+            (0, "r1", workload.large(workload.H100), workload.STANDARD),
+            (100, "r2", workload.large(workload.H100), workload.STANDARD),
+        ],
         ends=[],
         until=300,
         want=Outcome(
-            replicas={"r1": (ASSIGNED, "a", [])},
+            replicas={"r1": (ASSIGNED, "a", []), "r2": (WAITING, None, [])},
             preemptions=0,
+            corrections=0,
+            withdrawals=0,
+            admission_refusals=0,
+        ),
+    ),
+    # d2 takes node 0 at 21s and serves at 921s. d1 takes half of node 1 at
+    # 621s and serves at 981s, so it's the more recently started. p preempts
+    # d1 at 1005s and B holds node 1 for it. d3 arrives at 1010s, while the
+    # view still shows node 1 half free, but B won't place it there.
+    ScheduleCase(
+        name="HoldKeepsFreedNode",
+        reason="B gives no other replica a node it holds for a preemptor, so the preemptor binds there once d1 drains.",
+        confirm=False,
+        observe_pods=True,
+        node_choice=LEAST,
+        clusters={"a": _pool(cluster="a", ready=2, max_nodes=2, obtainable=2)},
+        blockers={},
+        arrivals=[
+            (0, "d2", workload.large(workload.H100), workload.DEV),
+            (600, "d1", workload.medium(workload.H100, 4), workload.DEV),
+            (1000, "p", workload.large(workload.H100), workload.PRODUCTION),
+            (1010, "d3", workload.medium(workload.H100, 4), workload.DEV),
+        ],
+        ends=[],
+        until=1200,
+        want=Outcome(
+            replicas={
+                "d2": (SERVING, "a", ["a/h100/0"]),
+                "d1": (WAITING, None, []),
+                "p": (STARTING, "a", ["a/h100/1"]),
+                "d3": (WAITING, None, []),
+            },
+            preemptions=1,
+            corrections=0,
+            withdrawals=0,
+            admission_refusals=0,
+        ),
+    ),
+    # s0 is assigned to a, where a blocker the view doesn't show yet keeps it
+    # from binding, and d to b. s1 arrives at 880s, preempts d and holds b.
+    # Correction returns s0 to Waiting at 905s. s0, of s1's shape and priority
+    # but wanted earlier, fits nowhere, so the pass at 950s, after d drains,
+    # marks that shape and priority hopeless before it reaches s1.
+    ScheduleCase(
+        name="HeldPastHopeless",
+        reason="A replica holding nodes is assigned once its victims drain, though a like replica before it can't fit.",
+        confirm=False,
+        observe_pods=True,
+        node_choice=LEAST,
+        clusters={
+            "a": _pool(cluster="a", ready=1, max_nodes=1, obtainable=1),
+            "b": _pool(cluster="b", ready=1, max_nodes=1, obtainable=1),
+        },
+        blockers={"a": [8]},
+        arrivals=[
+            (0, "s0", workload.large(workload.H100), workload.STANDARD),
+            (0, "d", workload.large(workload.H100), workload.DEV),
+            (880, "s1", workload.large(workload.H100), workload.STANDARD),
+        ],
+        ends=[],
+        until=1100,
+        want=Outcome(
+            replicas={
+                "s0": (WAITING, None, []),
+                "d": (WAITING, None, []),
+                "s1": (STARTING, "b", ["b/h100/0"]),
+            },
+            preemptions=1,
+            corrections=1,
+            withdrawals=0,
+            admission_refusals=0,
+        ),
+    ),
+    # A blocker takes node 0 at 1s. B predicts d1 on node 0 and d2 on node 1,
+    # but both bind to node 1. At 30s the view shows the blocker but neither
+    # d, so the ledger charges d1, which doesn't fit node 0, to node 1. To make
+    # room for p, crediting d1 back to node 0, where B predicted it, would
+    # free nothing p could use.
+    ScheduleCase(
+        name="CreditWhereCharged",
+        reason="B credits a victim's pod back where its ledger charged it, so preempting d1 and d2 frees node 1.",
+        confirm=False,
+        observe_pods=True,
+        node_choice=LEAST,
+        clusters={"a": _pool(cluster="a", ready=2, max_nodes=2, obtainable=2)},
+        blockers={"a": [8]},
+        arrivals=[
+            (0, "d1", workload.medium(workload.H100, 4), workload.DEV),
+            (0, "d2", workload.medium(workload.H100, 4), workload.DEV),
+            (25, "p", workload.large(workload.H100), workload.PRODUCTION),
+        ],
+        ends=[],
+        until=200,
+        want=Outcome(
+            replicas={
+                "d1": (WAITING, None, []),
+                "d2": (WAITING, None, []),
+                "p": (STARTING, "a", ["a/h100/1"]),
+            },
+            preemptions=2,
             corrections=0,
             withdrawals=0,
             admission_refusals=0,
@@ -424,7 +576,7 @@ def test_schedule(case: ScheduleCase) -> None:
             kube.Pod(id=-i - 1, replica=-1, pool=pool.name, gpus=g) for i, g in enumerate(case.blockers.get(name, []))
         ]
         c.add(blockers)
-    f.scheduler = central.Central(sim, f, central.Config(confirm=case.confirm))
+    f.scheduler = central.Central(sim, f, central.Config(confirm=case.confirm, observe_pods=case.observe_pods))
     deployments = {}
     for t, name, shape, priority in case.arrivals:
         deployments[name] = fleet.Deployment(name=name, priority=priority, shape=shape)

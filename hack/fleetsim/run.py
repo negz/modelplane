@@ -39,6 +39,7 @@ class Variant:
     cluster_gang: bool = False
     priority: bool = True
     correction: bool = True
+    observe_pods: bool = True
 
 
 # Builds a variant's scheduler, given its own random stream.
@@ -52,7 +53,9 @@ def _today(sim: engine.Sim, f: fleet.Fleet, _: Variant, rng: random.Random) -> f
 
 def _central(sim: engine.Sim, f: fleet.Fleet, variant: Variant, _: random.Random, *, confirm: bool) -> fleet.Scheduler:
     """Variant B, or C if confirm."""
-    config = central.Config(confirm=confirm, priority=variant.priority, correction=variant.correction)
+    config = central.Config(
+        confirm=confirm, priority=variant.priority, correction=variant.correction, observe_pods=variant.observe_pods
+    )
     return central.Central(sim, f, config)
 
 
