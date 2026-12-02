@@ -33,19 +33,22 @@ nix run .#test -- fleetsim
 Variant A imports compose-model-deployment's scheduler and the generated
 models, so run the simulator through Nix, which puts both on its path. `--help`
 lists the toggles: `--cluster-gang`, `--no-priority`, `--no-correction`,
-`--no-observe-pods`, `--oversubscription`, `--diurnal-amplitude`,
-`--walk-interval`, `--seeds`, `--days` and `--jobs`. A run of the baseline,
-12 simulated hours of warm-up and 3 days measured, takes about half a minute
-for B or C, and about ten minutes for A, which runs the real scheduler every
-reconcile. Runs go in parallel, one per CPU.
+`--no-observe-pods`, `--pod-priority`, `--reconcile-workers`,
+`--reconcile-duration`, `--oversubscription`, `--diurnal-amplitude`,
+`--walk-interval`, `--seeds`, `--days` and `--jobs`. A run of the baseline, 12
+simulated hours of warm-up and 3 days measured, takes about half a minute for
+B or C, and a few minutes for A, which runs the real scheduler. Runs go in
+parallel, one per CPU.
 
 The output is a markdown section per scenario, with a table per goal: a row per
 metric and a column per variant. Every variant sees the same workload for a
 given seed, so variants are compared seed by seed. Each cell is the variant's
 mean over seeds. Other than the reference variant's (`--reference`, default C),
-it's followed by the mean and standard deviation of its difference from the
-reference with the same toggles, seed by seed, and the number of seeds it was
-better in. `--json` writes every run's metrics.
+it's followed by its difference from the reference with the same toggles, seed
+by seed: the mean difference, ± the standard error of that mean, and the number
+of seeds it was better in. A `*` marks a mean difference a two-sided paired
+t-test finds at the 5% level, roughly one more than 2.3 standard errors from
+zero over 10 seeds. `--json` writes every run's metrics.
 
 ## Layout
 
@@ -295,7 +298,7 @@ preemption off. `--no-correction` turns B's correction off. A has neither.
 | 1 | Idle while a replica fits: at each sample, the free GPUs of each pool that some Waiting replica fits on whole, now, against the live nodes. |
 | 2 | By priority class, p50, p90, p99 and max over the replicas wanted after the warm-up: time placed, from wanted until its pods first all bound, excluding cold start; total time waiting, all the time it was Waiting or Assigned, including after being preempted, corrected, withdrawn or losing pods, up to its removal or the end; and time from wanted to first serving. Time placed and to first serving are over the replicas placed or served. |
 | 2 | Never served counts the replicas there at the end that never have. Removed unserved counts those wanted after the warm-up and removed, by scale-down or their deployment leaving, before they served. |
-| 4 | Preemptions per simulated day, corrections, withdrawals and replicas that lost pods to failures, and the GPU-hours spent loading because of each but failures, which are recovering. |
+| 4 | Preemptions per simulated day, corrections, withdrawals and replicas that lost pods to failures, and the GPU-hours spent loading because of each. Recovering in place after a failure is its own GPU category, so loading after a failure is C's: a replica whose admission its cluster withdrew because a failure left no room, loading wherever it's placed next. |
 | 5 | The longest any replica waited to first serve, counting a replica that never did up to its removal or the end. Replicas not serving at the end that have waited over an hour. |
 | 7 | Post-training GPU-hours kept by checkpoints, and jobs completed. |
 | Cost | Reconciles (A), scheduler passes, assignments, admission attempts and refusals. |
@@ -312,13 +315,15 @@ Counters and GPU-hours cover only the measured period, after the warm-up.
 | `post-training` | A post-training job every 2 hours on average. |
 | `everything` | All of the above. |
 
-Post-training gets little even at the trough. In sample runs, 150 to 250 of
-the 1,088 H100 GPUs are free between 01:00 and 05:00, but spread over most
-nodes: no more than four nodes are wholly free at any hour, and usually none.
-A job needs whole nodes, and dev replicas of whole-node shapes, large and
-multi-node, wait for the same thing at higher priority. That's what spreading
-placement does to whole-node work, rather than an artefact of the scenario, so
-the scenario keeps the spec's jobs.
+Post-training gets little, for two reasons. There's little slack by
+construction: at the default amplitude the trough still asks for about 0.9 of
+the fleet. And a job needs whole nodes, which spreading placement leaves few
+of. In sample runs under LeastAllocated, 150 to 250 of the 1,088 H100 GPUs are
+free between 01:00 and 05:00, but spread over most nodes: no more than four
+nodes are wholly free at any hour, and usually none, and dev replicas of
+whole-node shapes wait for the same nodes at higher priority. Packing helps:
+over 4 seeds, C's jobs keep 592 useful GPU-hours and complete 4.0 under
+LeastAllocated, and 1,045 and 8.0 under MostAllocated.
 
 ## Interpretations of the spec
 

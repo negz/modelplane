@@ -48,12 +48,12 @@ CELL_CASES = [
     ),
     CellCase(
         name="PairedDifference",
-        reason="Another variant's cell has its mean, its seed-by-seed difference's mean and spread, and its wins.",
+        reason="Another variant's cell has its mean, its mean difference and that mean's standard error, and its wins.",
         values=[2, 2, 5],
         reference=[1, 3, 2],
         better=report.LESS,
         is_reference=False,
-        want="3.0 (+1.0 ± 2.0, 1/3)",
+        want="3.0 (+1.0 ± 1.2 SE, 1/3)",
     ),
     CellCase(
         name="MoreIsBetter",
@@ -62,7 +62,7 @@ CELL_CASES = [
         reference=[1, 3, 2],
         better=report.MORE,
         is_reference=False,
-        want="3.0 (+1.0 ± 2.0, 2/3)",
+        want="3.0 (+1.0 ± 1.2 SE, 2/3)",
     ),
     CellCase(
         name="SkipsNaN",
@@ -71,7 +71,7 @@ CELL_CASES = [
         reference=[1, 1, math.nan],
         better=report.LESS,
         is_reference=False,
-        want="3.0 (+1.0 ± 0.0, 0/1)",
+        want="3.0 (+1.0 ± - SE, 0/1)",
     ),
     CellCase(
         name="LargeValues",
@@ -80,7 +80,16 @@ CELL_CASES = [
         reference=[900, 900],
         better=report.MORE,
         is_reference=False,
-        want="1,100 (+200 ± 141, 2/2)",
+        want="1,100 (+200 ± 100 SE, 2/2)",
+    ),
+    CellCase(
+        name="Significant",
+        reason="A mean difference beyond the paired t-test's 5% critical value is marked.",
+        values=[5, 6, 7],
+        reference=[1, 1, 1],
+        better=report.MORE,
+        is_reference=False,
+        want="6.0 (+5.0* ± 0.6 SE, 3/3)",
     ),
 ]
 

@@ -22,6 +22,12 @@ from hack.fleetsim import run, workload
 # Values at least this large are shown without decimals.
 WHOLE = 100
 
+# The two-sided 95% critical values of Student's t, by degrees of freedom.
+# Beyond the table, the normal distribution's.
+T_95 = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57, 6: 2.45, 7: 2.36, 8: 2.31, 9: 2.26, 10: 2.23,
+        11: 2.20, 12: 2.18, 13: 2.16, 14: 2.14, 15: 2.13, 16: 2.12, 17: 2.11, 18: 2.10, 19: 2.09, 20: 2.09,
+        25: 2.06, 30: 2.04}  # fmt: skip
+
 # Whether more of a metric is better (1) or worse (-1).
 MORE = 1
 LESS = -1
@@ -69,7 +75,7 @@ TABLES: list[tuple[str, list[tuple[str, str, int]]]] = [
             ("loading GPU-h, preempted", "loading_gpu_hours_preempted", LESS),
             ("loading GPU-h, corrected", "loading_gpu_hours_corrected", LESS),
             ("loading GPU-h, withdrawn", "loading_gpu_hours_withdrawn", LESS),
-            ("loading GPU-h, failure", "loading_gpu_hours_failure", LESS),
+            ("loading GPU-h, moved after a failure", "loading_gpu_hours_failure", LESS),
             ("longest wait (h)", "longest_wait_hours", LESS),
             ("waiting > 1h at end", "waiting_over_1h_at_end", LESS),
         ],
@@ -101,6 +107,10 @@ def label(v: run.Variant) -> str:
         flags.append("no correction")
     if not v.observe_pods:
         flags.append("no observe pods")
+    if v.pod_priority is not None and v.pod_priority != run.POD_PRIORITY[v.name]:
+        flags.append("pod priority" if v.pod_priority else "no pod priority")
+    if v.name == "A" and (v.reconcile_workers, v.reconcile_duration) != (100, 3.0):
+        flags.append(f"{v.reconcile_workers} workers, {v.reconcile_duration:g}s reconciles")
     return f"{v.name} ({', '.join(flags)})"
 
 
@@ -113,7 +123,10 @@ def number(x: float, *, sign: bool = False) -> str:
 def cell(values: list[float], reference: list[float], better: int, *, is_reference: bool) -> str:
     """A variant's mean, and unless it's the reference, its seed-by-seed difference from the reference.
 
-    Seeds where either value is NaN, such as a percentile of nothing, are left out.
+    The difference is its mean, the standard error of that mean, and the seeds
+    the variant was better in. A * marks a difference a paired t-test finds
+    at the 5% level. Seeds where either value is NaN, such as a percentile of
+    nothing, are left out.
     """
     mine = [v for v in values if not math.isnan(v)]
     if not mine:
@@ -124,9 +137,22 @@ def cell(values: list[float], reference: list[float], better: int, *, is_referen
     diffs = [v - r for v, r in zip(values, reference, strict=True) if not math.isnan(v) and not math.isnan(r)]
     if not diffs:
         return mean
-    sd = statistics.stdev(diffs) if len(diffs) > 1 else 0.0
+    diff = statistics.fmean(diffs)
+    if len(diffs) > 1:
+        se = statistics.stdev(diffs) / math.sqrt(len(diffs))
+        significant = "*" if abs(diff) > _critical(len(diffs) - 1) * se else ""
+    else:
+        se, significant = math.nan, ""
     wins = sum(1 for d in diffs if d * better > 0)
-    return f"{mean} ({number(statistics.fmean(diffs), sign=True)} ± {number(sd)}, {wins}/{len(diffs)})"
+    error = "-" if math.isnan(se) else number(se)
+    return f"{mean} ({number(diff, sign=True)}{significant} ± {error} SE, {wins}/{len(diffs)})"
+
+
+def _critical(df: int) -> float:
+    """The two-sided 95% critical value of t with df degrees of freedom, or of the next fewer the table has."""
+    if df > max(T_95):
+        return 1.96
+    return T_95[max(k for k in T_95 if k <= df)]
 
 
 def table(title: str, headings: list[str], rows: list[list[str]]) -> str:

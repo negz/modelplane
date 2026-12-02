@@ -44,8 +44,8 @@ def _run(job: Job) -> dict[str, float]:
     return run.simulate(job.scenario, job.variant, job.seed)
 
 
-def main() -> None:
-    """Parse arguments, do every run, and print the comparison."""
+def _parser() -> argparse.ArgumentParser:
+    """The CLI's arguments."""
     parser = argparse.ArgumentParser(
         prog="python -m hack.fleetsim", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -64,9 +64,21 @@ def main() -> None:
     parser.add_argument("--no-priority", action="store_true", help="No priority order, and no preemption.")
     parser.add_argument("--no-correction", action="store_true", help="B never takes a stuck replica off its cluster.")
     parser.add_argument("--no-observe-pods", action="store_true", help="B never learns where pods bound.")
+    parser.add_argument(
+        "--pod-priority",
+        choices=["on", "off"],
+        help="Whether clusters bind pending pods by priority. Default on for B and C, off for A.",
+    )
+    parser.add_argument("--reconcile-workers", type=int, default=100, help="A's reconciles running at once.")
+    parser.add_argument("--reconcile-duration", type=float, default=3.0, help="Seconds each of A's reconciles takes.")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="Runs to do at once.")
     parser.add_argument("--json", type=pathlib.Path, help="Also write every run's metrics here.")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    """Parse arguments, do every run, and print the comparison."""
+    args = _parser().parse_args()
 
     names = list(dict.fromkeys([args.reference, *args.variant]))
     variants = [
@@ -77,6 +89,9 @@ def main() -> None:
             priority=not args.no_priority,
             correction=not args.no_correction,
             observe_pods=not args.no_observe_pods,
+            pod_priority=None if args.pod_priority is None else args.pod_priority == "on",
+            reconcile_workers=args.reconcile_workers,
+            reconcile_duration=args.reconcile_duration,
         )
         for choice in args.node_choice
         for name in names
@@ -114,9 +129,9 @@ def main() -> None:
             f"{s.demand.mean_walk_interval / workload.HOUR:g}h on average.\n"
         )
         print(
-            f"Each cell is the variant's mean over seeds. Other than {args.reference}'s, it's followed by the mean and "
-            f"standard deviation of its difference from {args.reference} seed by seed, and the seeds it was better "
-            "in.\n"
+            f"Each cell is the variant's mean over seeds. Other than {args.reference}'s, it's followed by its "
+            f"difference from {args.reference}, seed by seed: the mean difference, ± the standard error of that "
+            f"mean, and the seeds it was better in. * marks a difference a paired t-test finds at the 5% level.\n"
         )
         runs = {
             v: [m for j, m in zip(jobs, results, strict=True) if j.scenario is s and j.variant == v] for v in variants
