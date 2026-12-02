@@ -53,6 +53,10 @@ class Cause(enum.StrEnum):
     FAILURE = "failure"
 
 
+# The states in which a replica is wanted but its pods aren't all bound.
+UNBOUND = (State.WAITING, State.ASSIGNED)
+
+
 @dataclasses.dataclass(eq=False)
 class Deployment:
     """A deployment, or a post-training job, which is a deployment of one replica that finishes."""
@@ -86,9 +90,17 @@ class Replica:
     pools: list[str] = dataclasses.field(default_factory=list)
     pods: list[kube.Pod] = dataclasses.field(default_factory=list)
     assigned_at: float | None = None
+    # When every one of the replica's pods was first bound.
+    first_bound_at: float | None = None
     serving_since: float | None = None
     first_served_at: float | None = None
     removed_at: float | None = None
+    # Seconds spent Waiting or Assigned, up to unbound_since.
+    waited: float = 0.0
+    # When the replica last became Waiting or Assigned, or None if it isn't.
+    unbound_since: float | None = None
+    # Whether the replica is re-binding or re-loading pods it lost to a node failure.
+    recovering: bool = False
     # The cold start, or a job's next checkpoint or completion.
     timer: engine.Event | None = None
 
@@ -185,7 +197,11 @@ class Fleet:
         deployment.desired = desired
         for _ in range(desired - len(deployment.replicas)):
             replica = Replica(
-                id=next(self._ids), deployment=deployment, wanted_at=self.sim.now, waiting_since=self.sim.now
+                id=next(self._ids),
+                deployment=deployment,
+                wanted_at=self.sim.now,
+                waiting_since=self.sim.now,
+                unbound_since=self.sim.now,
             )
             deployment.replicas.append(replica)
             self.replicas[replica.id] = replica
@@ -222,7 +238,7 @@ class Fleet:
         """
         if replica.state != State.WAITING or replica.removed_at is not None:
             raise ValueError(f"can't assign replica {replica.id}, which is {replica.state} or removed")
-        replica.state = State.ASSIGNED
+        self._enter(replica, State.ASSIGNED)
         replica.cluster = on
         replica.pools = pools
         replica.assigned_at = self.sim.now
@@ -261,8 +277,9 @@ class Fleet:
         self._stop(replica)
         if replica.cluster is not None:
             replica.cluster.delete(replica.pods)
-        replica.state = State.WAITING
+        self._enter(replica, State.WAITING)
         replica.cause = cause
+        replica.recovering = False
         replica.cluster = None
         replica.pools = []
         replica.pods = []
@@ -278,7 +295,7 @@ class Fleet:
         if replica.cluster is None:
             raise ValueError(f"can't preempt replica {replica.id}, which has no cluster")
         self._stop(replica)
-        replica.state = State.DRAINING
+        self._enter(replica, State.DRAINING)
         unbound = [p for p in replica.pods if p.node is None]
         replica.cluster.delete(unbound)
         replica.pods = [p for p in replica.pods if p.node is not None]
@@ -309,12 +326,24 @@ class Fleet:
         if replica.state == State.SERVING:
             replica.waiting_since = self.sim.now
         if replica.state in (State.STARTING, State.SERVING):
-            replica.state = State.ASSIGNED
+            self._enter(replica, State.ASSIGNED)
         replica.serving_since = None
+
+    def _enter(self, replica: Replica, state: State) -> None:
+        """Move a replica to a state, accounting for the time it spends Waiting or Assigned."""
+        if replica.state in UNBOUND and state not in UNBOUND:
+            if replica.unbound_since is None:
+                raise ValueError(f"replica {replica.id} is {replica.state} with no time it became so")
+            replica.waited += self.sim.now - replica.unbound_since
+            replica.unbound_since = None
+        if replica.state not in UNBOUND and state in UNBOUND:
+            replica.unbound_since = self.sim.now
+        replica.state = state
 
     def _serve(self, replica: Replica) -> None:
         """A replica's cold start finished."""
-        replica.state = State.SERVING
+        self._enter(replica, State.SERVING)
+        replica.recovering = False
         replica.serving_since = self.sim.now
         if replica.first_served_at is None:
             replica.first_served_at = self.sim.now
@@ -350,7 +379,9 @@ class Fleet:
             replica = self.replicas.get(replica_id)
             if replica is None or replica.state != State.ASSIGNED or not replica.bound():
                 continue
-            replica.state = State.STARTING
+            self._enter(replica, State.STARTING)
+            if replica.first_bound_at is None:
+                replica.first_bound_at = self.sim.now
             replica.timer = self.sim.after(replica.deployment.shape.cold_start, lambda r=replica: self._serve(r))
 
     def lost(self, cluster: kube.Cluster, pods: list[kube.Pod]) -> None:  # noqa: ARG002  # The Listener protocol passes the cluster.
@@ -365,6 +396,7 @@ class Fleet:
                 continue
             self._stop(replica)
             replica.cause = Cause.FAILURE
+            replica.recovering = True
             self.count("failure_restarts")
             self._scheduler().pods_lost(replica, lost)
 

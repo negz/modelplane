@@ -17,12 +17,14 @@ and reserve a placement against its live nodes before the fleet commits to it
 From the repository root:
 
 ```bash
-# Every variant on the baseline scenario, 3 seeds, LeastAllocated clusters.
+# Every variant on the baseline scenario, 10 seeds, LeastAllocated clusters,
+# compared with C.
 nix run .#fleetsim
 
-# Both cluster node-choice policies, two scenarios, results as JSON too.
-nix run .#fleetsim -- --scenario baseline failures \
-  --node-choice LeastAllocated MostAllocated --json results.json
+# B and C under both cluster node-choice policies, two scenarios, compared
+# with B, and results as JSON too.
+nix run .#fleetsim -- --scenario baseline failures --variant B C \
+  --reference B --node-choice LeastAllocated MostAllocated --json results.json
 
 # The unit tests.
 nix run .#test -- fleetsim
@@ -31,14 +33,19 @@ nix run .#test -- fleetsim
 Variant A imports compose-model-deployment's scheduler and the generated
 models, so run the simulator through Nix, which puts both on its path. `--help`
 lists the toggles: `--cluster-gang`, `--no-priority`, `--no-correction`,
-`--oversubscription`, `--seeds`, `--days` and `--jobs`. A run of the baseline,
+`--no-observe-pods`, `--oversubscription`, `--diurnal-amplitude`,
+`--walk-interval`, `--seeds`, `--days` and `--jobs`. A run of the baseline,
 12 simulated hours of warm-up and 3 days measured, takes about half a minute
 for B or C, and about ten minutes for A, which runs the real scheduler every
 reconcile. Runs go in parallel, one per CPU.
 
-The output is a markdown section per scenario, with a table per goal. Each
-cell is the mean and standard deviation across seeds. `--json` writes every
-run's metrics, which include some the tables leave out.
+The output is a markdown section per scenario, with a table per goal: a row per
+metric and a column per variant. Every variant sees the same workload for a
+given seed, so variants are compared seed by seed. Each cell is the variant's
+mean over seeds. Other than the reference variant's (`--reference`, default C),
+it's followed by the mean and standard deviation of its difference from the
+reference with the same toggles, seed by seed, and the number of seeds it was
+better in. `--json` writes every run's metrics.
 
 ## Layout
 
@@ -54,6 +61,7 @@ run's metrics, which include some the tables leave out.
 | `metrics.py` | GPU-use sampling and the end-of-run summary. |
 | `scenarios.py` | The fleet and the scenarios. |
 | `run.py` | One run: scenario, variant, seed. `SCHEDULERS` maps variant names to schedulers. |
+| `report.py` | The metrics the CLI reports, and how it compares variants. |
 | `__main__.py` | The CLI. |
 
 ## The model
@@ -142,11 +150,12 @@ Placing a replica creates its pods, which appear on the cluster 15 seconds
 later. A pod lost to a node failure stops its replica serving. The replica
 starts again, with a full cold start, once its pods are all bound again.
 
-A ready node's GPUs are serving, loading, stranded, draining or idle, by the
-state of the replica whose pod holds them: Serving, Starting, Assigned and
-Draining respectively. A replica whose recreated pods haven't bound yet is
-Assigned, so the GPUs its other pods hold count as stranded. Once they've all
-bound it's Starting, so they count as loading.
+A ready node's GPUs are serving, loading, stranded, recovering, draining or
+idle. Most follow the state of the replica whose pod holds them: Serving,
+Starting, Assigned and Draining are serving, loading, stranded and draining. A
+replica that lost pods to a node failure is recovering, whether it's re-binding
+them (Assigned) or re-loading (Starting), until it serves again, so failures'
+cost doesn't mix with misplacement.
 
 ### Variants
 
@@ -258,11 +267,12 @@ preemption off. `--no-correction` turns B's correction off. A has neither.
 
 | Goal | Metric |
 |---|---|
-| 1 | GPU-hours on ready nodes by category: serving, loading, stranded, draining, idle. |
+| 1 | GPU-hours on ready nodes by category: serving, loading, stranded, recovering, draining, idle. Serving GPU-hours by priority class too. |
 | 1 | Idle while a pod waits: at each sample, the free GPUs on each ready node with room for a pod of some Waiting replica of its GPU kind, or some pending pod of its pool. Free means neither allocated nor reserved. |
 | 1 | Idle while a replica fits: at each sample, the free GPUs of each pool that some Waiting replica fits on whole, now, against the live nodes. |
-| 2 | Minutes from a replica being wanted to first serving, by priority class: p50, p90, p99 and max, over the replicas wanted after the warm-up that served. Never served counts the replicas there at the end that never have. Removed unserved counts those wanted after the warm-up and removed, by scale-down or their deployment leaving, before they served. |
-| 4 | Preemptions, corrections, withdrawals and replicas that lost pods to failures, and the GPU-hours spent loading because of each. |
+| 2 | By priority class, p50, p90, p99 and max over the replicas wanted after the warm-up: time placed, from wanted until its pods first all bound, excluding cold start; total time waiting, all the time it was Waiting or Assigned, including after being preempted, corrected, withdrawn or losing pods, up to its removal or the end; and time from wanted to first serving. Time placed and to first serving are over the replicas placed or served. |
+| 2 | Never served counts the replicas there at the end that never have. Removed unserved counts those wanted after the warm-up and removed, by scale-down or their deployment leaving, before they served. |
+| 4 | Preemptions per simulated day, corrections, withdrawals and replicas that lost pods to failures, and the GPU-hours spent loading because of each but failures, which are recovering. |
 | 5 | The longest any replica waited to first serve, counting a replica that never did up to its removal or the end. Replicas not serving at the end that have waited over an hour. |
 | 7 | Post-training GPU-hours kept by checkpoints, and jobs completed. |
 | Cost | Reconciles (A), scheduler passes, assignments, admission attempts and refusals. |
@@ -331,8 +341,6 @@ Where the spec was silent or ambiguous, the simulator does the following.
 - **Removal doesn't drain.** Only preemption drains. Scale-down, correction
   and withdrawal delete pods at once. A preempted replica's pending pods hold
   nothing, so they're deleted when its drain starts.
-- **A recovering replica's GPUs are stranded until its pods all bind**, then
-  loading, rather than loading throughout (see Replica lifecycle).
 - **Recreated pods appear at once**, without the creation delay: a controller
   on the cluster recreates them.
 - **C's reserved but unbound GPUs count as idle**, since nothing holds them,
@@ -349,6 +357,11 @@ Where the spec was silent or ambiguous, the simulator does the following.
   of a shape and priority fits nowhere and can't preempt, the rest of that
   shape and priority are skipped for the pass, since nothing in the pass gives
   them more room.
+- **C admits one replica at a time.** A pass waits out each admission's round
+  trip before asking about the next replica, so the replicas last in the
+  queue, the lowest priority, wait longest. It adds about a minute and a half
+  to dev's median time placed, but doesn't change how GPUs are shared out. A
+  fleet scheduler could pipeline admissions to different clusters.
 - **Oversubscription is per GPU kind**, so neither kind's demand dwarfs the
   other's. Post-training demand comes on top, and doesn't follow the daily
   cycle.

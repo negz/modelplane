@@ -12,113 +12,63 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run scenarios under scheduler variants across seeds, and summarize the results as markdown tables.
+"""Run scenarios under scheduler variants across seeds, and compare them as markdown tables.
 
-python -m hack.fleetsim --scenario baseline --variant B C --seeds 3
+    python -m hack.fleetsim --scenario baseline --variant A B C --reference C
+
+Every variant sees the same workload for a given seed, so each variant is
+compared with the reference variant seed by seed.
 """
 
 import argparse
 import concurrent.futures
 import dataclasses
 import json
-import math
 import os
 import pathlib
-import statistics
 
-from hack.fleetsim import fit, run, scenarios, workload
-
-# Values at least this large are shown without decimals.
-WHOLE = 100
-
-# Each table's title, then its columns: (heading, metric).
-TABLES: list[tuple[str, list[tuple[str, str]]]] = [
-    (
-        "GPU-hours on ready nodes (goal 1)",
-        [
-            ("serving", "gpu_hours_serving"),
-            ("loading", "gpu_hours_loading"),
-            ("stranded", "gpu_hours_stranded"),
-            ("draining", "gpu_hours_draining"),
-            ("idle", "gpu_hours_idle"),
-            ("idle, pod waits", "gpu_hours_idle_while_waiting"),
-            ("idle, replica fits", "gpu_hours_idle_whole_replica"),
-        ],
-    ),
-    (
-        "Disruption and waiting (goals 4 and 5)",
-        [
-            ("preemptions", "preemptions"),
-            ("corrections", "corrections"),
-            ("withdrawals", "withdrawals"),
-            ("failure restarts", "failure_restarts"),
-            ("loading GPU-h, preempted", "loading_gpu_hours_preempted"),
-            ("loading GPU-h, corrected", "loading_gpu_hours_corrected"),
-            ("loading GPU-h, withdrawn", "loading_gpu_hours_withdrawn"),
-            ("loading GPU-h, failure", "loading_gpu_hours_failure"),
-            ("longest wait (h)", "longest_wait_hours"),
-            ("waiting > 1h at end", "waiting_over_1h_at_end"),
-        ],
-    ),
-    (
-        "Post-training and cost (goal 7)",
-        [
-            ("useful GPU-h", "post_training_useful_gpu_hours"),
-            ("jobs completed", "jobs_completed"),
-            ("reconciles", "reconciles"),
-            ("passes", "passes"),
-            ("assignments", "assignments"),
-            ("admission attempts", "admission_attempts"),
-            ("admission refusals", "admission_refusals"),
-            ("scale-up failures", "scale_up_failures"),
-        ],
-    ),
-]
+from hack.fleetsim import fit, report, run, scenarios, workload
 
 
 @dataclasses.dataclass(frozen=True)
 class Job:
     """One run to do."""
 
-    scenario: str
-    days: float
-    # Overrides the scenario's oversubscription, if set.
-    oversubscription: float | None
+    scenario: scenarios.Scenario
     variant: run.Variant
     seed: int
 
 
 def _run(job: Job) -> dict[str, float]:
     """Do one run. A module-level function, so a process pool can call it."""
-    scenario = dataclasses.replace(scenarios.SCENARIOS[job.scenario], days=job.days)
-    if job.oversubscription is not None:
-        demand = dataclasses.replace(scenario.demand, oversubscription=job.oversubscription)
-        scenario = dataclasses.replace(scenario, demand=demand)
-    return run.simulate(scenario, job.variant, job.seed)
+    return run.simulate(job.scenario, job.variant, job.seed)
 
 
 def main() -> None:
-    """Parse arguments, do every run, and print the summary."""
+    """Parse arguments, do every run, and print the comparison."""
     parser = argparse.ArgumentParser(
         prog="python -m hack.fleetsim", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--scenario", nargs="+", default=["baseline"], choices=sorted(scenarios.SCENARIOS))
     parser.add_argument("--variant", nargs="+", default=sorted(run.SCHEDULERS), choices=sorted(run.SCHEDULERS))
+    parser.add_argument("--reference", default="C", choices=sorted(run.SCHEDULERS), help="Compare variants with this.")
     parser.add_argument(
         "--node-choice", nargs="+", default=[fit.NodeChoice.LEAST_ALLOCATED], choices=list(fit.NodeChoice)
     )
-    parser.add_argument("--seeds", type=int, default=3, help="Run seeds 1 to this.")
+    parser.add_argument("--seeds", type=int, default=10, help="Run seeds 1 to this.")
     parser.add_argument("--days", type=float, default=3.0, help="Days to measure, after the warm up.")
-    parser.add_argument(
-        "--oversubscription", type=float, help="Requested GPUs over GPUs at max nodes, in steady state. Default 1.5."
-    )
+    parser.add_argument("--oversubscription", type=float, help="Requested GPUs over GPUs at max nodes, at the peak.")
+    parser.add_argument("--diurnal-amplitude", type=float, help="How far demand falls from its peak, as a fraction.")
+    parser.add_argument("--walk-interval", type=float, help="Mean hours between a deployment's replica steps.")
     parser.add_argument("--cluster-gang", action="store_true", help="Clusters bind a replica's pods all or nothing.")
     parser.add_argument("--no-priority", action="store_true", help="No priority order, and no preemption.")
     parser.add_argument("--no-correction", action="store_true", help="B never takes a stuck replica off its cluster.")
+    parser.add_argument("--no-observe-pods", action="store_true", help="B never learns where pods bound.")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="Runs to do at once.")
     parser.add_argument("--json", type=pathlib.Path, help="Also write every run's metrics here.")
     args = parser.parse_args()
 
+    names = list(dict.fromkeys([args.reference, *args.variant]))
     variants = [
         run.Variant(
             name=name,
@@ -126,87 +76,63 @@ def main() -> None:
             cluster_gang=args.cluster_gang,
             priority=not args.no_priority,
             correction=not args.no_correction,
+            observe_pods=not args.no_observe_pods,
         )
-        for name in args.variant
         for choice in args.node_choice
+        for name in names
     ]
-    jobs = [
-        Job(s, args.days, args.oversubscription, v, seed)
-        for s in args.scenario
-        for v in variants
-        for seed in range(1, args.seeds + 1)
-    ]
+    demand = {}
+    if args.oversubscription is not None:
+        demand["oversubscription"] = args.oversubscription
+    if args.diurnal_amplitude is not None:
+        demand["diurnal_amplitude"] = args.diurnal_amplitude
+    if args.walk_interval is not None:
+        demand["mean_walk_interval"] = args.walk_interval * workload.HOUR
+    chosen = []
+    for name in args.scenario:
+        s = scenarios.SCENARIOS[name]
+        chosen.append(dataclasses.replace(s, days=args.days, demand=dataclasses.replace(s.demand, **demand)))
+    jobs = [Job(s, v, seed) for s in chosen for v in variants for seed in range(1, args.seeds + 1)]
+    # Variant A's runs take far longer than the others', so start them first.
+    order = sorted(range(len(jobs)), key=lambda i: jobs[i].variant.name != "A")
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(_run, jobs))
+        done = dict(zip(order, pool.map(_run, [jobs[i] for i in order]), strict=True))
+    results = [done[i] for i in range(len(jobs))]
 
     if args.json:
         records = [
-            {"scenario": j.scenario, "variant": dataclasses.asdict(j.variant), "seed": j.seed, "metrics": m}
+            {"scenario": j.scenario.name, "variant": dataclasses.asdict(j.variant), "seed": j.seed, "metrics": m}
             for j, m in zip(jobs, results, strict=True)
         ]
         args.json.write_text(json.dumps(records, indent=2))
 
-    for scenario in args.scenario:
-        print(f"## {scenario}\n")
-        oversubscription = args.oversubscription or scenarios.SCENARIOS[scenario].demand.oversubscription
+    for s in chosen:
+        print(f"## {s.name}\n")
         print(
-            f"{args.seeds} seeds, {args.days:g} days each, {oversubscription:g}x oversubscribed. "
-            "Mean ± standard deviation across seeds.\n"
+            f"{args.seeds} seeds of {s.days:g} days, {s.demand.oversubscription:g}x oversubscribed at the daily peak, "
+            f"{s.demand.diurnal_amplitude:g} diurnal amplitude, replicas stepping every "
+            f"{s.demand.mean_walk_interval / workload.HOUR:g}h on average.\n"
         )
-        by_variant = {
-            v: [m for j, m in zip(jobs, results, strict=True) if j.scenario == scenario and j.variant == v]
-            for v in variants
+        print(
+            f"Each cell is the variant's mean over seeds. Other than {args.reference}'s, it's followed by the mean and "
+            f"standard deviation of its difference from {args.reference} seed by seed, and the seeds it was better "
+            "in.\n"
+        )
+        runs = {
+            v: [m for j, m in zip(jobs, results, strict=True) if j.scenario is s and j.variant == v] for v in variants
         }
-        for title, columns in TABLES:
-            print(
-                _table(
-                    title,
-                    ["variant", *[h for h, _ in columns]],
-                    [[_label(v), *[_cell([m[k] for m in runs]) for _, k in columns]] for v, runs in by_variant.items()],
-                )
-            )
-        latency = [("p50", "serve_minutes_p50"), ("p90", "serve_minutes_p90"), ("p99", "serve_minutes_p99")]
-        latency += [("max", "serve_minutes_max"), ("never served", "never_served")]
-        latency += [("removed unserved", "removed_unserved")]
-        rows = [
-            [_label(v), name, *[_cell([m[f"{k}_{name}"] for m in runs]) for _, k in latency]]
-            for v, runs in by_variant.items()
-            for name in workload.PRIORITY_CLASSES.values()
-        ]
-        print(
-            _table(
-                "Minutes from wanted to first serving (goal 2)", ["variant", "class", *[h for h, _ in latency]], rows
-            )
-        )
-
-
-def _label(v: run.Variant) -> str:
-    """A variant and its toggles, as a table row's label."""
-    flags = [str(v.node_choice)]
-    if v.cluster_gang:
-        flags.append("gang")
-    if not v.priority:
-        flags.append("no priority")
-    if not v.correction:
-        flags.append("no correction")
-    return f"{v.name} ({', '.join(flags)})"
-
-
-def _cell(values: list[float]) -> str:
-    """Values' mean and standard deviation, ignoring NaNs."""
-    values = [v for v in values if not math.isnan(v)]
-    if not values:
-        return "-"
-    mean = statistics.fmean(values)
-    sd = statistics.stdev(values) if len(values) > 1 else 0.0
-    return f"{mean:,.0f} ± {sd:,.0f}" if abs(mean) >= WHOLE else f"{mean:.1f} ± {sd:.1f}"
-
-
-def _table(title: str, headings: list[str], rows: list[list[str]]) -> str:
-    """A titled markdown table."""
-    lines = [f"### {title}\n", "| " + " | ".join(headings) + " |", "|" + "---|" * len(headings)]
-    lines += ["| " + " | ".join(row) + " |" for row in rows]
-    return "\n".join(lines) + "\n"
+        for title, rows in report.TABLES:
+            cells = []
+            for label, key, better in rows:
+                row = [label]
+                for v in variants:
+                    reference = dataclasses.replace(v, name=args.reference)
+                    values = [m[key] for m in runs[v]]
+                    row.append(
+                        report.cell(values, [m[key] for m in runs[reference]], better, is_reference=v == reference)
+                    )
+                cells.append(row)
+            print(report.table(title, ["metric", *[report.label(v) for v in variants]], cells))
 
 
 if __name__ == "__main__":

@@ -15,13 +15,16 @@
 """What a run measures: GPU use sampled over time, and replicas' waits at the end."""
 
 import collections
+import dataclasses
 import math
 
 from hack.fleetsim import engine, fit, fleet, kube, workload
 
 HOUR = 3600.0
+DAY = 24 * HOUR
 
-# The category each replica state puts the GPUs its bound pods hold in.
+# The category each replica state puts the GPUs its bound pods hold in, unless
+# it's recovering pods it lost to a node failure.
 CATEGORIES = {
     fleet.State.SERVING: "serving",
     fleet.State.STARTING: "loading",
@@ -33,6 +36,7 @@ GPU_CATEGORIES = (
     "serving",
     "loading",
     "stranded",
+    "recovering",
     "draining",
     "idle",
     "idle_while_waiting",
@@ -49,9 +53,10 @@ class Sampler:
         self.fleet = f
         self.end = end
         self.interval = interval
-        # GPU-seconds by category, and by the cause of loading.
+        # GPU-seconds by category, by the cause of loading, and serving by priority.
         self.gpu_seconds: collections.defaultdict[str, float] = collections.defaultdict(float)
         self.loading_by_cause: collections.defaultdict[str, float] = collections.defaultdict(float)
+        self.serving_by_priority: collections.defaultdict[int, float] = collections.defaultdict(float)
         sim.at(start, self.sample)
 
     def sample(self) -> None:
@@ -62,14 +67,19 @@ class Sampler:
             self.gpu_seconds[category] += gpus * self.interval
         for pod in (p for c in self.fleet.clusters for pool in c.pools.values() for n in pool.ready() for p in n.pods):
             replica = self.fleet.replicas[pod.replica]
-            if replica.state == fleet.State.STARTING:
+            category = _category(replica)
+            if category == "loading":
                 self.loading_by_cause[replica.cause] += pod.gpus * self.interval
+            if category == "serving":
+                self.serving_by_priority[replica.deployment.priority] += pod.gpus * self.interval
 
     def gpus(self) -> dict[str, int]:
         """How the fleet's ready GPUs are used now.
 
-        Every ready GPU is serving, loading, stranded, draining or idle, by the
-        state of the replica its pod belongs to. idle_while_waiting counts the
+        Every ready GPU is serving, loading, stranded, recovering, draining or
+        idle, by the state of the replica its pod belongs to. A replica
+        re-binding or re-loading pods it lost to a node failure is recovering,
+        whatever its state. idle_while_waiting counts the
         free GPUs on each node that could host a pod of some Waiting replica
         of the node's GPU kind, or some pending pod of the node's pool. Free
         GPUs are neither allocated nor reserved. idle_whole_replica counts the
@@ -94,7 +104,7 @@ class Sampler:
             for pool in c.pools.values():
                 for node in pool.ready():
                     for pod in node.pods:
-                        used[CATEGORIES[self.fleet.replicas[pod.replica].state]] += pod.gpus
+                        used[_category(self.fleet.replicas[pod.replica])] += pod.gpus
                     used["idle"] += node.gpus - node.allocated
                     free = node.free()
                     eligible = min(
@@ -105,6 +115,37 @@ class Sampler:
                         used["idle_while_waiting"] += free
             used["idle_whole_replica"] += _whole_replica_free(c, {r.deployment.shape for r in waiting})
         return used
+
+
+def _category(replica: fleet.Replica) -> str:
+    """The category of the GPUs a replica's bound pods hold."""
+    if replica.recovering and replica.state in (fleet.State.ASSIGNED, fleet.State.STARTING):
+        return "recovering"
+    return CATEGORIES[replica.state]
+
+
+@dataclasses.dataclass(frozen=True)
+class Waits:
+    """How long a replica waited, in seconds."""
+
+    # From wanted until its pods were first all bound, or None if they never were.
+    placed: float | None
+    # All the time it was Waiting or Assigned, until it was removed or the end.
+    waiting: float
+    # From wanted until it first served, or None if it never did.
+    served: float | None
+
+
+def waits(replica: fleet.Replica, end: float) -> Waits:
+    """How long a replica waited, as of end or when it was removed."""
+    waiting = replica.waited
+    if replica.unbound_since is not None:
+        waiting += (replica.removed_at if replica.removed_at is not None else end) - replica.unbound_since
+    return Waits(
+        placed=None if replica.first_bound_at is None else replica.first_bound_at - replica.wanted_at,
+        waiting=waiting,
+        served=None if replica.first_served_at is None else replica.first_served_at - replica.wanted_at,
+    )
 
 
 def _whole_replica_free(c: kube.Cluster, shapes: set[workload.Shape]) -> int:
@@ -121,10 +162,11 @@ def _whole_replica_free(c: kube.Cluster, shapes: set[workload.Shape]) -> int:
 def summarize(f: fleet.Fleet, sampler: Sampler, start: float, end: float) -> dict[str, float]:
     """A run's metrics, from its sampler, its fleet's counters, and its replicas as they are at end.
 
-    Time to first serving is measured for replicas wanted from start on, and
-    its percentiles are of those that served. Never served counts every
-    replica there at end that has never served, and removed unserved those
-    wanted from start on that were removed before they served.
+    Waits are measured for replicas wanted from start on. Time placed and
+    time to first serving are of those that were placed or served. Total time
+    waiting is of them all, up to their removal or end. Never served counts
+    every replica there at end that has never served, and removed unserved
+    those wanted from start on that were removed before they served.
     """
     out: dict[str, float] = {}
     for category in GPU_CATEGORIES:
@@ -133,11 +175,18 @@ def summarize(f: fleet.Fleet, sampler: Sampler, start: float, end: float) -> dic
         out[f"loading_gpu_hours_{cause}"] = sampler.loading_by_cause[cause] / HOUR
 
     for priority, name in workload.PRIORITY_CLASSES.items():
+        out[f"serving_gpu_hours_{name}"] = sampler.serving_by_priority[priority] / HOUR
         replicas = [r for r in f.history if r.deployment.priority == priority and r.wanted_at >= start]
-        waits = sorted((r.first_served_at - r.wanted_at) / 60 for r in replicas if r.first_served_at is not None)
-        for q in (50, 90, 99):
-            out[f"serve_minutes_p{q}_{name}"] = _percentile(waits, q)
-        out[f"serve_minutes_max_{name}"] = waits[-1] if waits else math.nan
+        measured = [waits(r, end) for r in replicas]
+        for metric, minutes in (
+            ("placed", [w.placed / 60 for w in measured if w.placed is not None]),
+            ("waiting", [w.waiting / 60 for w in measured]),
+            ("serve", [w.served / 60 for w in measured if w.served is not None]),
+        ):
+            minutes.sort()
+            for q in (50, 90, 99):
+                out[f"{metric}_minutes_p{q}_{name}"] = _percentile(minutes, q)
+            out[f"{metric}_minutes_max_{name}"] = minutes[-1] if minutes else math.nan
         out[f"never_served_{name}"] = sum(
             1 for r in f.replicas.values() if r.deployment.priority == priority and r.first_served_at is None
         )
@@ -168,6 +217,7 @@ def summarize(f: fleet.Fleet, sampler: Sampler, start: float, end: float) -> dic
         "admission_refusals",
     ):
         out[counter] = f.counters[counter]
+    out["preemptions_per_day"] = f.counters["preemptions"] / ((end - start) / DAY)
     out["post_training_useful_gpu_hours"] = f.counters["post_training_useful_gpu_seconds"] / HOUR
     return out
 
