@@ -15,6 +15,7 @@
 """The fleets and conditions a run can simulate."""
 
 import dataclasses
+import math
 import random
 
 from hack.fleetsim import workload
@@ -110,20 +111,21 @@ SCENARIOS = {
 }
 
 
-def stockouts(pool: PoolSpec, horizon: float, rng: random.Random) -> list[tuple[float, int]]:
+def stockouts(pool: PoolSpec, demand: workload.Demand, horizon: float, rng: random.Random) -> list[tuple[float, int]]:
     """When an autoscaled pool's obtainable node count changes, and to what: (time, nodes).
 
-    The cloud supplies every node the pool can have for a mean of 12 hours,
-    then runs short for a mean of 4 hours, supplying a quarter to three
-    quarters of them, and so on.
+    The cloud supplies every node the pool can have, except that on half of
+    days, at random, it runs short during the morning ramp in demand. The
+    shortage starts 1 to 7 hours after the daily trough, lasts 2 to 6 hours,
+    and supplies half to nine tenths of max_nodes.
     """
+    trough = (demand.diurnal_peak + 12 * HOUR) % DAY
     changes = [(0.0, pool.max_nodes)]
-    t = rng.expovariate(1 / (12 * HOUR))
-    while t < horizon:
-        changes.append((t, round(rng.uniform(0.25, 0.75) * pool.max_nodes)))
-        t += rng.expovariate(1 / (4 * HOUR))
-        changes.append((t, pool.max_nodes))
-        t += rng.expovariate(1 / (12 * HOUR))
+    for day in range(math.ceil(horizon / DAY)):
+        if rng.random() < 0.5:  # noqa: PLR2004  # Half of days.
+            start = day * DAY + trough + rng.uniform(1 * HOUR, 7 * HOUR)
+            changes.append((start, round(rng.uniform(0.5, 0.9) * pool.max_nodes)))
+            changes.append((start + rng.uniform(2 * HOUR, 6 * HOUR), pool.max_nodes))
     return [(t, n) for t, n in changes if t < horizon]
 
 

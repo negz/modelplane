@@ -20,6 +20,7 @@ counts and post-training jobs for a given seed.
 """
 
 import dataclasses
+import math
 import random
 import typing
 
@@ -159,17 +160,23 @@ def mean_gpus_per_replica(catalog: tuple[CatalogEntry, ...]) -> float:
 class Demand:
     """The parameters a run's demand is generated from."""
 
-    # Steady-state requested GPUs of each kind, over that kind's GPUs at max nodes.
+    # Steady-state requested GPUs of each kind at the daily peak, over that
+    # kind's GPUs at max nodes.
     oversubscription: float = 1.5
+    # How far serving demand falls from its daily peak to its trough, as a
+    # fraction of the peak.
+    diurnal_amplitude: float = 0.4
+    # The time of day demand peaks. The trough is twelve hours later.
+    diurnal_peak: float = 15 * HOUR
     mean_lifetime: float = DAY
     # Deployments of each priority class, by weight.
     priorities: tuple[tuple[int, float], ...] = ((PRODUCTION, 0.3), (STANDARD, 0.4), (DEV, 0.3))
-    # A deployment's initial desired replicas are drawn uniformly from 1 to
-    # this. Its desired replicas then random-walk between 1 and twice its
-    # initial count less one, whose uniform stationary distribution has the
-    # initial count as its mean.
+    # A deployment's base replicas start uniformly from 1 to this, then
+    # random-walk between 1 and twice the starting count less one, whose
+    # uniform stationary distribution has the starting count as its mean. Its
+    # desired replicas are its base replicas scaled by the daily cycle.
     max_initial_replicas: int = 4
-    mean_walk_interval: float = HOUR
+    mean_walk_interval: float = 4 * HOUR
     # Deployments alive at the start arrive over this long, rather than all at once.
     initial_ramp: float = HOUR
     # Mean seconds between post-training job arrivals, or None for no jobs.
@@ -208,8 +215,16 @@ def generate(
 
     gpus_by_kind is the fleet's GPUs of each kind at max nodes. Each kind's
     deployments arrive as a Poisson process at the rate that, by Little's law,
-    requests demand.oversubscription times those GPUs in steady state. The
-    deployments alive at the start are drawn from that steady state.
+    requests demand.oversubscription times those GPUs in steady state at the
+    daily peak. The deployments alive at the start are drawn from that steady
+    state.
+
+    A deployment's desired replicas are its base replicas times the daily
+    factor, rounded down after adding an offset drawn once per deployment from
+    0 to 1. That rounding has the scaled count as its mean, so the fleet's
+    demand follows the cycle though most deployments have few replicas. A
+    deployment may want none at the trough. Desired replicas are recomputed
+    every 15 minutes and at each step of the base walk.
     """
     mean_replicas = (1 + demand.max_initial_replicas) / 2
     deployments: list[DeploymentPlan] = []
@@ -229,12 +244,20 @@ def generate(
             priority = rng.choices([p for p, _ in demand.priorities], weights=[w for _, w in demand.priorities])[0]
             end = arrival + rng.expovariate(1 / demand.mean_lifetime)
             initial = rng.randint(1, demand.max_initial_replicas)
-            desired = [(arrival, initial)]
+            base = [(arrival, initial)]
             t = arrival + rng.expovariate(1 / demand.mean_walk_interval)
             while t < min(end, horizon):
                 step = rng.choice((-1, 0, 1))
-                desired.append((t, min(max(desired[-1][1] + step, 1), 2 * initial - 1)))
+                base.append((t, min(max(base[-1][1] + step, 1), 2 * initial - 1)))
                 t += rng.expovariate(1 / demand.mean_walk_interval)
+            offset = rng.random()
+            times = sorted({t for t, _ in base} | set(_grid(arrival, min(end, horizon), 15 * 60)))
+            desired: list[tuple[float, int]] = []
+            for t in times:
+                count = next(n for start, n in reversed(base) if start <= t)
+                scaled = math.floor(count * daily(demand, t) + offset)
+                if not desired or desired[-1][1] != scaled:
+                    desired.append((t, scaled))
             name = f"{kind.lower()}-{len(deployments)}"
             deployments.append(DeploymentPlan(name, priority, shape, arrival, end, tuple(desired)))
 
@@ -245,6 +268,17 @@ def generate(
             work = rng.uniform(*demand.post_training_work)
             jobs.append(JobPlan(f"job-{len(jobs)}", shape, arrival, work))
     return deployments, jobs
+
+
+def daily(demand: Demand, t: float) -> float:
+    """The daily factor serving demand is scaled by at time t: 1 at the peak, 1 - amplitude at the trough."""
+    return 1 - demand.diurnal_amplitude * (1 - math.cos(2 * math.pi * (t - demand.diurnal_peak) / DAY)) / 2
+
+
+def _grid(start: float, end: float, step: float) -> list[float]:
+    """The multiples of step from start, inclusive, to end, exclusive."""
+    first = math.ceil(start / step) * step
+    return [first + i * step for i in range(max(math.ceil((end - first) / step), 0))]
 
 
 def _poisson_times(rate: float, horizon: float, rng: random.Random) -> list[float]:

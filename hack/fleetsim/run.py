@@ -15,8 +15,10 @@
 """One run: a scenario, a scheduler variant, and a seed.
 
 Each source of randomness draws from its own stream, seeded from the run's
-seed and scenario, so the demand, failures and stockouts a seed produces are
-the same whatever the variant.
+seed, so the demand, failures and stockouts a seed produces are the same
+whatever the variant. Scenarios share streams too: a seed's deployments are the
+same in every scenario, and post-training jobs, failures and stockouts come on
+top.
 """
 
 import collections.abc
@@ -71,7 +73,7 @@ def simulate(scenario: scenarios.Scenario, variant: Variant, seed: int) -> dict[
     horizon = scenario.warmup + scenario.days * scenarios.DAY
 
     def rng(stream: str) -> random.Random:
-        return random.Random(f"{seed}/{scenario.name}/{stream}")
+        return random.Random(f"{seed}/{stream}")
 
     sim = engine.Sim()
     f = fleet.Fleet(sim, fleet.Config(measure_from=scenario.warmup))
@@ -80,7 +82,7 @@ def simulate(scenario: scenarios.Scenario, variant: Variant, seed: int) -> dict[
         c = f.add_cluster(spec.name, [_pool(spec.name, p) for p in spec.pools], config)
         for p in spec.pools:
             if scenario.stockouts and p.max_nodes > p.min_nodes:
-                for t, n in scenarios.stockouts(p, horizon, rng(f"stockouts/{spec.name}/{p.name}")):
+                for t, n in scenarios.stockouts(p, scenario.demand, horizon, rng(f"stockouts/{spec.name}/{p.name}")):
                     sim.at(t, functools.partial(c.set_obtainable, p.name, n))
             if scenario.node_mtbf is not None:
                 for t, slot, repair in scenarios.failures(

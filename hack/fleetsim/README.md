@@ -107,11 +107,20 @@ one-GPU and two two-GPU pods). Whole-node shapes only run on H100. A
 deployment's shape, priority class and lifetime are drawn when it arrives.
 
 Each GPU kind gets its own stream of deployments, at the Poisson rate that by
-Little's law requests 1.5 times that kind's GPUs (at max nodes) in steady
-state. Deployments alive at the start arrive over the first hour. A deployment
-lives a mean of a day. Its desired replicas start between 1 and 4 and move by
--1, 0 or +1, each equally likely, about hourly, between 1 and twice the
-starting count less one.
+Little's law requests 1.5 times that kind's GPUs (at max nodes) in steady state
+at the daily peak. Deployments alive at the start arrive over the first hour.
+A deployment lives a mean of a day. Its base replicas start between 1 and 4 and
+move by -1, 0 or +1, each equally likely, every 4 hours on average
+(`--walk-interval`), between 1 and twice the starting count less one.
+
+Serving demand follows a daily cycle. It peaks at 15:00, and falls to 60% of
+the peak at 03:00 (`--diurnal-amplitude`, 0.4), so at the trough the fleet is
+asked for about 0.9 of its GPUs. A deployment's desired replicas are its base
+replicas times the cycle's factor, rounded down after adding an offset drawn
+once per deployment. That keeps the fleet's demand on the cycle though most
+deployments have a handful of replicas, and means a deployment may want none at
+the trough. Desired replicas are recomputed every 15 minutes. Measuring starts
+at noon, after the warm-up, so a run of whole days measures whole cycles.
 
 Post-training jobs arrive every 2 hours on average in the scenarios that have
 them. A job is a gang of 1 to 8 whole H100 nodes, at priority 10, that needs 2
@@ -120,7 +129,8 @@ or lost, it resumes from its last checkpoint. Done, it leaves.
 
 All of this is generated before the run from the run's own random streams. A
 seed gives every variant the same deployments, replica counts, jobs, failures
-and stockouts.
+and stockouts, and every scenario the same deployments: post-training jobs,
+failures and stockouts come on top.
 
 ### Replica lifecycle
 
@@ -259,21 +269,23 @@ preemption off. `--no-correction` turns B's correction off. A has neither.
 
 Counters and GPU-hours cover only the measured period, after the warm-up.
 
-## What the default demand can't show
+## Scenarios
 
-At the default 1.5x oversubscription, two scenarios measure little.
+| Scenario | Adds to the baseline |
+|---|---|
+| `baseline` | The fleet above, fixed-size pools, 1.5x oversubscribed at the peak. |
+| `autoscaled` | Every pool of 12 or more nodes autoscales from a quarter of its nodes. On half of days, a pool's cloud runs short during the morning ramp in demand: from 1 to 7 hours after the trough, for 2 to 6 hours, it supplies half to nine tenths of `max_nodes`. Pools shrink overnight, then fail to grow back. |
+| `failures` | Node failures. |
+| `post-training` | A post-training job every 2 hours on average. |
+| `everything` | All of the above. |
 
-- **Autoscaled pools sit at their maximum.** They grow to `max_nodes` during
-  the warm-up, and with more work than GPUs no node is ever empty for 15
-  minutes, so none is removed and none needs adding. After the warm-up the
-  autoscaled scenario is the baseline: no scale-up fails, and nothing is
-  withdrawn or corrected for a stockout.
-- **Post-training never runs.** A job needs whole nodes, and Waiting dev
-  replicas, at higher priority, take every GPU that frees up first. Useful
-  post-training GPU-hours and jobs completed are zero for every variant.
-
-Both come alive below 1x, where demand sometimes leaves nodes empty, for
-example `--scenario autoscaled post-training --oversubscription 0.9`.
+Post-training gets little even at the trough. In sample runs, 150 to 250 of
+the 1,088 H100 GPUs are free between 01:00 and 05:00, but spread over most
+nodes: no more than four nodes are wholly free at any hour, and usually none.
+A job needs whole nodes, and dev replicas of whole-node shapes, large and
+multi-node, wait for the same thing at higher priority. That's what spreading
+placement does to whole-node work, rather than an artefact of the scenario, so
+the scenario keeps the spec's jobs.
 
 ## Interpretations of the spec
 
@@ -338,14 +350,16 @@ Where the spec was silent or ambiguous, the simulator does the following.
   shape and priority are skipped for the pass, since nothing in the pass gives
   them more room.
 - **Oversubscription is per GPU kind**, so neither kind's demand dwarfs the
-  other's. Post-training demand comes on top.
+  other's. Post-training demand comes on top, and doesn't follow the daily
+  cycle.
+- **The daily cycle has one phase**, every cluster on one clock, peaking at
+  15:00.
 - **Demand parameters the spec leaves open:** catalog weights (in
   `workload.CATALOG`), a 30/40/30 production/standard/dev mix, the replica
-  walk's bounds, a 10-minute post-training cold start, a 12-hour warm-up, and
-  initial deployments arriving over an hour.
-- **Stockouts** alternate a mean 12 hours of full supply with a mean 4 hours
-  of a quarter to three quarters of `max_nodes`. In the autoscaled scenarios
-  every pool of 12 or more nodes autoscales from a quarter of its nodes.
+  walk's bounds, the cycle's rounding, a 10-minute post-training cold start, a
+  12-hour warm-up, and initial deployments arriving over an hour.
+- **Stockouts** are as the autoscaled scenario describes. Pools of 8 nodes
+  stay fixed there.
 - **Failed nodes still count** toward their pool's node count, and the
   autoscaler doesn't replace them.
 - **Node choice ties are deterministic**, where kube-scheduler breaks them at
