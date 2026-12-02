@@ -35,8 +35,8 @@ assigns a claimed replica only from a reconcile that starts claim_settle after
 the claim was written, and whose plan still keeps the claim.
 
 A preemptor is assigned at once in either mode, holding its target's nodes. A
-victim's deployment drains it when its plan chooses the replica as a victim,
-or when a hold recorded on a preemptor names it.
+victim's deployment drains it when a hold recorded on a preemptor names it,
+and by default also when its own plan chooses the replica as a victim.
 """
 
 import collections
@@ -60,11 +60,21 @@ class Mode(enum.StrEnum):
     CLAIM = "claim"
 
 
+class StepAside(enum.StrEnum):
+    """What has a victim's deployment drain it."""
+
+    # Its own plan choosing it as a victim, or a recorded hold naming it.
+    PLAN = "plan"
+    # Only a recorded hold naming it.
+    HOLDS = "holds"
+
+
 @dataclasses.dataclass(frozen=True)
 class Config:
     """How every deployment schedules."""
 
     mode: Mode = Mode.ORDER
+    step_aside: StepAside = StepAside.PLAN
     # Reconciles running at once, and how long each takes, as for variant A.
     workers: int = 100
     reconcile_duration: float = 3.0
@@ -286,10 +296,12 @@ class Shared:
     def _decide_placed(self, deployment: fleet.Deployment, r: plan.Replica, planned: Planned) -> Write | None:
         """What a reconcile writes to one of its deployment's placed replicas, if anything.
 
-        It steps aside if its plan chooses it as a victim, or a hold names it.
-        Otherwise it's taken back if its pods haven't all bound in time.
+        It steps aside if a hold names it, or with StepAside.PLAN if its plan
+        chooses it as a victim. Otherwise it's taken back if its pods haven't
+        all bound in time.
         """
-        if r.id in planned.victims or any(pod.id in planned.held_from for pod in r.pods):
+        chosen = self.config.step_aside == StepAside.PLAN and r.id in planned.victims
+        if chosen or any(pod.id in planned.held_from for pod in r.pods):
             return functools.partial(self._step_aside, r.id, frozenset(pod.id for pod in r.pods))
         if not self.config.correction or r.state != fleet.State.ASSIGNED:
             return None

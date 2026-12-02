@@ -37,6 +37,9 @@ OBSERVATION_LAG = 15.0
 # How long after a claim is written D-claim may assign it, by default.
 CLAIM_SETTLE = 10.0
 
+# What has D's victims step aside, by default.
+STEP_ASIDE = "plan"
+
 
 @dataclasses.dataclass(frozen=True)
 class Variant:
@@ -56,6 +59,9 @@ class Variant:
     reconcile_duration: float = 3.0
     # Variant D-claim: how long after a claim is written a reconcile must start to assign it.
     claim_settle: float = CLAIM_SETTLE
+    # Variant D: whether a victim steps aside when its own plan chooses it
+    # (plan), or only when a recorded hold names it (holds).
+    step_aside: str = STEP_ASIDE
     # Seconds before a cluster's view reaches the fleet.
     observation_lag: float = OBSERVATION_LAG
 
@@ -85,6 +91,7 @@ def _shared(sim: engine.Sim, f: fleet.Fleet, variant: Variant, *, mode: shared.M
         workers=variant.reconcile_workers,
         reconcile_duration=variant.reconcile_duration,
         claim_settle=variant.claim_settle,
+        step_aside=shared.StepAside(variant.step_aside),
         priority=variant.priority,
         correction=variant.correction,
         observe_pods=variant.observe_pods,

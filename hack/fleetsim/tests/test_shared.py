@@ -24,6 +24,9 @@ from hack.fleetsim import engine, fleet, kube, shared, workload
 ORDER = shared.Mode.ORDER
 CLAIM = shared.Mode.CLAIM
 
+PLAN = shared.StepAside.PLAN
+HOLDS = shared.StepAside.HOLDS
+
 WAITING = fleet.State.WAITING
 ASSIGNED = fleet.State.ASSIGNED
 STARTING = fleet.State.STARTING
@@ -64,6 +67,7 @@ class Case:
     name: str
     reason: str
     mode: shared.Mode
+    step_aside: shared.StepAside
     workers: int
     reconcile_duration: float
     claim_settle: float
@@ -89,6 +93,7 @@ CASES = [
         name="SameSnapshotAgrees",
         reason="Reconciles that read one snapshot compute one plan, so their writes don't overcommit a node.",
         mode=ORDER,
+        step_aside=PLAN,
         workers=2,
         reconcile_duration=3,
         claim_settle=10,
@@ -127,6 +132,7 @@ CASES = [
         name="DifferentSnapshotsConflict",
         reason="Reconciles that read different snapshots plan differently, so both assign to b and d2 is stranded.",
         mode=ORDER,
+        step_aside=PLAN,
         workers=100,
         reconcile_duration=10,
         claim_settle=10,
@@ -157,6 +163,7 @@ CASES = [
         name="DifferentSnapshotsClaimsRelease",
         reason="Claims from different snapshots conflict on b, and the lower-ordered is released before it has pods.",
         mode=CLAIM,
+        step_aside=PLAN,
         workers=100,
         reconcile_duration=10,
         claim_settle=10,
@@ -185,6 +192,7 @@ CASES = [
         name="ClaimNotSettled",
         reason="A reconcile that starts before a claim has settled leaves it unassigned.",
         mode=CLAIM,
+        step_aside=PLAN,
         workers=100,
         reconcile_duration=3,
         claim_settle=10,
@@ -210,6 +218,7 @@ CASES = [
         name="ClaimSettles",
         reason="A reconcile that starts once a claim has settled, and whose plan keeps it, assigns the replica.",
         mode=CLAIM,
+        step_aside=PLAN,
         workers=100,
         reconcile_duration=3,
         claim_settle=10,
@@ -236,6 +245,7 @@ CASES = [
         name="ClaimNoLongerPlaced",
         reason="A claim the plan no longer places is released, not assigned, and the replica claims where it fits.",
         mode=CLAIM,
+        step_aside=PLAN,
         workers=100,
         reconcile_duration=3,
         claim_settle=30,
@@ -265,6 +275,7 @@ CASES = [
         name="VictimStepsAside",
         reason="A victim's own deployment drains it, and no plan gives the node it held to another replica.",
         mode=ORDER,
+        step_aside=PLAN,
         workers=100,
         reconcile_duration=3,
         claim_settle=10,
@@ -303,6 +314,7 @@ CASES = [
         name="PlansDisagree",
         reason="A victim that steps aside before its preemptor holds its node leads a later plan to preempt another.",
         mode=ORDER,
+        step_aside=PLAN,
         workers=100,
         reconcile_duration=3,
         claim_settle=10,
@@ -332,6 +344,45 @@ CASES = [
             preemptions_disagreed=1,
         ),
     ),
+    # As PlansDisagree, but d1's deployment drains d1 only for a recorded
+    # hold. Its reconcile from 1000s chooses d1 as p's victim, but writes
+    # nothing. p's records the hold at 1003s, and d1's reconcile from 1003s
+    # finds it, and drains d1 at 1006s. No plan between saw d1 draining
+    # without a hold, so d2 keeps node 0.
+    Case(
+        name="StepAsideOnlyForHolds",
+        reason="A victim that steps aside only once its preemptor's hold names it leaves no plan to preempt another.",
+        mode=ORDER,
+        step_aside=HOLDS,
+        workers=100,
+        reconcile_duration=3,
+        claim_settle=10,
+        clusters={"a": _pool(cluster="a", nodes=2)},
+        blockers=[],
+        unblocks=[],
+        arrivals=[
+            (0, "d2", LARGE, workload.DEV, 1),
+            (600, "d1", workload.medium(workload.H100, 4), workload.DEV, 1),
+            (1000, "p", LARGE, workload.PRODUCTION, 1),
+            (1010, "d3", workload.medium(workload.H100, 4), workload.DEV, 1),
+        ],
+        scales=[],
+        until=1200,
+        want=Outcome(
+            replicas={
+                "d2": (SERVING, "a", ["a/h100/0"]),
+                "d1": (WAITING, None, []),
+                "p": (STARTING, "a", ["a/h100/1"]),
+                "d3": (WAITING, None, []),
+            },
+            assignments=3,
+            corrections=0,
+            claims_written=0,
+            claims_released=0,
+            step_asides=1,
+            preemptions_disagreed=0,
+        ),
+    ),
     # As VictimStepsAside, but with one worker, and p's deployment arriving
     # before d1's with no replicas. When p is wanted at 1000s, d2 then p then
     # d1 reconcile, one after another. p's plan preempts d1, and p's
@@ -341,6 +392,7 @@ CASES = [
         name="VictimStepsAsideForHold",
         reason="A victim's deployment drains it when a preemptor's recorded hold names it, though its own plan didn't.",
         mode=ORDER,
+        step_aside=PLAN,
         workers=1,
         reconcile_duration=3,
         claim_settle=10,
@@ -390,6 +442,7 @@ def test_shared(case: Case) -> None:
         sim.at(t, functools.partial(c.delete, [pod]))
     config = shared.Config(
         mode=case.mode,
+        step_aside=case.step_aside,
         workers=case.workers,
         reconcile_duration=case.reconcile_duration,
         claim_settle=case.claim_settle,

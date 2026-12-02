@@ -37,7 +37,7 @@ Variant A imports compose-model-deployment's scheduler and the generated
 models, so run the simulator through Nix, which puts both on its path. `--help`
 lists the toggles: `--cluster-gang`, `--no-priority`, `--no-correction`,
 `--no-observe-pods`, `--pod-priority`, `--reconcile-workers`,
-`--reconcile-duration`, `--claim-settle`, `--oversubscription`,
+`--reconcile-duration`, `--claim-settle`, `--step-aside`, `--oversubscription`,
 `--diurnal-amplitude`, `--walk-interval`, `--seeds`, `--days` and `--jobs`. A
 run of the baseline, 12 simulated hours of warm-up and 3 days measured, takes
 about half a minute for B or C, a minute or two for D, which plans the whole
@@ -327,7 +327,9 @@ victim whose deployment's plan chose it can step aside before its preemptor's
 deployment records the hold, and a reconcile that starts between sees the
 victim draining, held by no one, and has the preemptor take someone else. A
 step-aside no hold has named by the time the victim has drained counts as one
-plans disagreed on.
+plans disagreed on. With `--step-aside holds`, a victim steps aside only once a
+hold names it, never for its own plan, so a victim never drains before its
+preemptor holds its node, at the cost of a reconcile's delay.
 
 A deployment takes back its own replica whose pods haven't all bound 15
 minutes after it was assigned or lost pods, as B's correction does. It

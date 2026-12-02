@@ -80,6 +80,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Seconds after D-claim writes a claim before a reconcile may assign it.",
     )
     parser.add_argument(
+        "--step-aside",
+        choices=["plan", "holds"],
+        default=run.STEP_ASIDE,
+        help="Whether D's victims step aside when their own plan chooses them, or only for a recorded hold.",
+    )
+    parser.add_argument(
         "--observation-lag",
         type=float,
         default=run.OBSERVATION_LAG,
@@ -107,6 +113,7 @@ def main() -> None:
             reconcile_workers=args.reconcile_workers,
             reconcile_duration=args.reconcile_duration,
             claim_settle=args.claim_settle,
+            step_aside=args.step_aside,
             observation_lag=args.observation_lag,
         )
         for choice in args.node_choice

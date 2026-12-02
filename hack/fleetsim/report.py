@@ -118,6 +118,8 @@ def label(v: run.Variant) -> str:
         flags.append(f"{v.reconcile_workers} workers, {v.reconcile_duration:g}s reconciles")
     if v.name == "D-claim" and v.claim_settle != run.CLAIM_SETTLE:
         flags.append(f"{v.claim_settle:g}s claim settle")
+    if v.name.startswith("D-") and v.step_aside != run.STEP_ASIDE:
+        flags.append(f"step aside for {v.step_aside}")
     if v.observation_lag != run.OBSERVATION_LAG:
         flags.append(f"{v.observation_lag:g}s lag")
     return f"{v.name} ({', '.join(flags)})"
