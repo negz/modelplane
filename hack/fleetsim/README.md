@@ -77,8 +77,13 @@ has one GPU kind and node size, and between `min_nodes` and `max_nodes` nodes.
 A node is provisioning, ready or failed.
 
 Each cluster runs a scheduler modelled on kube-scheduler. Pods are pinned to a
-pool. Every second it binds the oldest pending pod that fits a ready node of
-its pool, skipping pods that don't fit, until none can bind. It picks among
+pool. Every second it binds the first pending pod that fits a ready node of its
+pool, skipping pods that don't fit, until none can bind. Pods come oldest
+first, or with pod priority (`--pod-priority`, on by default for B and C, off
+for A, since Modelplane sets no pod priority today) highest priority first,
+then oldest. A pod's priority is its replica's. Priority only orders binding,
+as with `preemptionPolicy: Never`: the cluster never preempts a pod to bind
+another, so preemption stays the fleet scheduler's decision. It picks among
 nodes by `LeastAllocated` (most free GPUs) or `MostAllocated` (fewest free GPUs
 that fit). Ties go to the node in the lowest slot. With `--cluster-gang` it
 binds a replica's pending pods all at once, or none of them. A pod pinned to a
@@ -200,9 +205,10 @@ waiting, or a published view shows more room. It takes replicas in priority
 order, then oldest first. It judges fit against a ledger: each node's free GPUs
 from the published view, less its own pods the view doesn't show yet (an
 assume cache), each charged to the node it believes the pod is on. Until the
-view shows where a pod bound, B believes it's where B predicted. It predicts as
-Modelplane does today: each pod on the node with the most free GPUs, smallest
-pods first. Once the view shows where a pod bound, B believes that, as
+view shows where a pod bound, B believes it's where B predicted. It predicts
+each pod on the node the cluster's published node-choice policy would pick,
+smallest pods first, as the cluster binds a replica's pods in order. Once the
+view shows where a pod bound, B believes that, as
 kube-scheduler's assume cache does, unless `--no-observe-pods` leaves it
 believing its prediction. A pool's nodes it could still add count as empty
 nodes, except while the pool's autoscaler backs off from a failed scale-up,
@@ -222,10 +228,13 @@ their original arrival times.
 
 The preemptor holds the nodes its placement used. B gives held nodes to no
 other replica: in the ledger they have no free GPUs, which also stands for the
-preemptor's pods, so it isn't charged on top of its victims. Once the victims
-have drained, B assigns the preemptor to the held nodes, as its prediction. The
-hold lasts until the view no longer shows the victims' pods, so the preemptor's
-pods aren't charged against GPUs the view still shows the victims holding.
+preemptor's pods, so it isn't charged on top of its victims. B assigns the
+preemptor to the held nodes as it preempts, so its pods are pending, with their
+priority, when the victims' GPUs free up. The hold lasts until the victims'
+pods are gone and the view no longer shows them, so the preemptor's pods
+aren't charged against GPUs the view still shows the victims holding. The hold
+is B's alone: nothing on the cluster stops an older or higher priority pending
+pod taking the freed GPUs first.
 
 A replica that isn't fully bound 15 minutes after it was placed, or after it
 lost pods, is taken off its cluster to wait again. That's a correction.
@@ -327,8 +336,11 @@ Where the spec was silent or ambiguous, the simulator does the following.
   has more free GPUs than it holds, so B caps each node at its size.
 - **B holds whole nodes for a preemptor**, including GPUs on them the
   preemptor doesn't need, which is the plain reading of "gives those nodes to
-  no one else". B assigns the preemptor to them without rechecking fit once
-  its victims are gone, so its belief about where they were decides.
+  no one else". Holding only the GPUs it needs made no measurable difference.
+- **B publishes no reservations.** A hold lives in B's ledger, so the cluster
+  binds any fitting pod there, by priority then age. Many of B's corrections
+  are holds lost this way, to another preemptor or a higher priority pending
+  pod.
 - **Every variant pays the 15-second creation delay** the spec gives A, since
   B and C also create a ModelReplica that becomes pods. C's reservation holds
   the GPUs from admission.
@@ -390,3 +402,6 @@ Where the spec was silent or ambiguous, the simulator does the following.
   except provisioning and the round trips and delays above.
 - Clusters never fail as a whole, and the fleet's view of a cluster is never
   lost, only late.
+- Clusters never preempt. Pods have `preemptionPolicy: Never` semantics:
+  kube-scheduler's own preemption is left out, so only the fleet scheduler
+  evicts anything.

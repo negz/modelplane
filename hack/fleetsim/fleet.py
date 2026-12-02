@@ -245,7 +245,13 @@ class Fleet:
         replica.pods = []
         for e, engine_pods in enumerate(replica.deployment.shape.engine_pods()):
             for p, gpus in enumerate(engine_pods):
-                pod = kube.Pod(id=next(self._ids), replica=replica.id, pool=pools[e], gpus=gpus)
+                pod = kube.Pod(
+                    id=next(self._ids),
+                    replica=replica.id,
+                    pool=pools[e],
+                    gpus=gpus,
+                    priority=replica.deployment.priority,
+                )
                 replica.pods.append(pod)
                 node = pins[e][p] if pins is not None else None
                 if node is not None:
@@ -264,7 +270,7 @@ class Fleet:
             raise ValueError(f"can't recreate pods of replica {replica.id}, which has no cluster")
         new = []
         for i, old in enumerate(lost):
-            pod = kube.Pod(id=next(self._ids), replica=replica.id, pool=old.pool, gpus=old.gpus)
+            pod = kube.Pod(id=next(self._ids), replica=replica.id, pool=old.pool, gpus=old.gpus, priority=old.priority)
             node = pins[i] if pins is not None else None
             if node is not None:
                 replica.cluster.reserve(pod, node)

@@ -43,6 +43,8 @@ class Pod:
     replica: int
     pool: str
     gpus: int
+    # The priority of the pod's replica. With pod_priority, it orders binding.
+    priority: int = 0
     # The node a pod may bind only to, holding its GPUs there until it does.
     pin: "Node | None" = None
     node: "Node | None" = None
@@ -158,6 +160,10 @@ class Config:
     node_choice: fit.NodeChoice = fit.NodeChoice.LEAST_ALLOCATED
     # Bind a replica's pending pods all at once or not at all.
     gang: bool = False
+    # Bind pending pods highest priority first, then oldest first, rather than
+    # oldest first. Priority orders binding only: as with preemptionPolicy
+    # Never, the cluster never preempts a pod to bind another.
+    pod_priority: bool = False
     bind_delay: float = 1.0
     observation_lag: float = 15.0
     provision_delay: float = 8 * 60.0
@@ -244,13 +250,19 @@ class Cluster:
             self._binding = self.sim.after(self.config.bind_delay, self._bind)
 
     def _bind(self) -> None:
-        """Bind the oldest pending pod that fits, or with gang set the oldest replica's pods that all fit."""
+        """Bind the first pending pod that fits, or with gang set the first replica's pods that all fit.
+
+        Pods come oldest first, or with pod_priority highest priority first,
+        then oldest first.
+        """
         self._binding = None
         free = {n: n.free() for p in self.pools.values() for n in p.nodes}
+        # Sorting is stable, so pods of one priority stay oldest first.
+        pending = sorted(self.pending, key=lambda p: -p.priority) if self.config.pod_priority else self.pending
         bound: list[Pod] = []
         if self.config.gang:
             gangs: dict[int, list[Pod]] = {}
-            for pod in self.pending:
+            for pod in pending:
                 gangs.setdefault(pod.replica, []).append(pod)
             for pods in gangs.values():
                 trial = dict(free)
@@ -266,7 +278,7 @@ class Cluster:
                     bound = [self._bind_pod(pod, node) for pod, node in zip(pods, nodes, strict=True)]
                     break
         else:
-            for pod in self.pending:
+            for pod in pending:
                 node = self._bindable(pod, free)
                 if node is not None:
                     bound = [self._bind_pod(pod, node)]

@@ -42,6 +42,9 @@ class Variant:
     priority: bool = True
     correction: bool = True
     observe_pods: bool = True
+    # Whether clusters bind pending pods by priority, or None for the
+    # variant's default in POD_PRIORITY.
+    pod_priority: bool | None = None
 
 
 # Builds a variant's scheduler, given its own random stream.
@@ -61,6 +64,10 @@ def _central(sim: engine.Sim, f: fleet.Fleet, variant: Variant, _: random.Random
     return central.Central(sim, f, config)
 
 
+# Whether each variant's clusters bind pending pods by priority by default.
+# Modelplane sets no pod priority today, so A's don't.
+POD_PRIORITY = {"A": False, "B": True, "C": True}
+
 SCHEDULERS: dict[str, SchedulerFactory] = {
     "A": _today,
     "B": functools.partial(_central, confirm=False),
@@ -77,7 +84,8 @@ def simulate(scenario: scenarios.Scenario, variant: Variant, seed: int) -> dict[
 
     sim = engine.Sim()
     f = fleet.Fleet(sim, fleet.Config(measure_from=scenario.warmup))
-    config = kube.Config(node_choice=variant.node_choice, gang=variant.cluster_gang)
+    pod_priority = POD_PRIORITY[variant.name] if variant.pod_priority is None else variant.pod_priority
+    config = kube.Config(node_choice=variant.node_choice, gang=variant.cluster_gang, pod_priority=pod_priority)
     for spec in scenario.clusters:
         c = f.add_cluster(spec.name, [_pool(spec.name, p) for p in spec.pools], config)
         for p in spec.pools:

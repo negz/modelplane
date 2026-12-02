@@ -59,12 +59,13 @@ class BindCase:
     reason: str
     # The GPUs already allocated on each 8-GPU node, n0, n1 and so on.
     nodes: list[int]
-    # Each pod's replica and GPUs, in the order they appear.
-    pods: list[tuple[int, int]]
+    # Each pod's replica, GPUs and priority, in the order they appear.
+    pods: list[tuple[int, int, int]]
     # Pods pinned to a node: pod index to node index.
     pins: dict[int, int]
     node_choice: fit.NodeChoice
     gang: bool
+    pod_priority: bool
     # The node each pod is bound to after a minute, or None.
     want: list[str | None]
 
@@ -74,103 +75,162 @@ BIND_CASES = [
         name="LeastAllocatedSpreads",
         reason="LeastAllocated binds the second pod to the emptier node.",
         nodes=[0, 0],
-        pods=[(1, 1), (2, 1)],
+        pods=[(1, 1, 0), (2, 1, 0)],
         pins={},
         node_choice=LEAST,
         gang=False,
+        pod_priority=False,
         want=["n0", "n1"],
     ),
     BindCase(
         name="MostAllocatedPacks",
         reason="MostAllocated binds the second pod beside the first.",
         nodes=[0, 0],
-        pods=[(1, 1), (2, 1)],
+        pods=[(1, 1, 0), (2, 1, 0)],
         pins={},
         node_choice=MOST,
         gang=False,
+        pod_priority=False,
         want=["n0", "n0"],
     ),
     BindCase(
         name="PodsBindAlone",
         reason="Without gang, a replica's pod binds though its sibling can't, stranding its GPUs.",
         nodes=[0, 8],
-        pods=[(1, 8), (1, 8)],
+        pods=[(1, 8, 0), (1, 8, 0)],
         pins={},
         node_choice=LEAST,
         gang=False,
+        pod_priority=False,
         want=["n0", None],
     ),
     BindCase(
         name="GangHoldsNothing",
         reason="With gang, a replica's pods bind all at once or not at all.",
         nodes=[0, 8],
-        pods=[(1, 8), (1, 8)],
+        pods=[(1, 8, 0), (1, 8, 0)],
         pins={},
         node_choice=LEAST,
         gang=True,
+        pod_priority=False,
         want=[None, None],
     ),
     BindCase(
         name="GangBindsAll",
         reason="With gang, a replica whose pods all fit binds them all.",
         nodes=[0, 0],
-        pods=[(1, 8), (1, 8)],
+        pods=[(1, 8, 0), (1, 8, 0)],
         pins={},
         node_choice=LEAST,
         gang=True,
+        pod_priority=False,
         want=["n0", "n1"],
     ),
     BindCase(
         name="GangSkipsStuckReplica",
         reason="With gang, an older replica that doesn't fit doesn't block a younger one that does.",
         nodes=[0, 8],
-        pods=[(1, 8), (1, 8), (2, 4)],
+        pods=[(1, 8, 0), (1, 8, 0), (2, 4, 0)],
         pins={},
         node_choice=LEAST,
         gang=True,
+        pod_priority=False,
         want=[None, None, "n0"],
     ),
     BindCase(
         name="PinnedBindsToPin",
         reason="A pinned pod binds to its node, though the policy prefers another.",
         nodes=[0, 0],
-        pods=[(1, 1)],
+        pods=[(1, 1, 0)],
         pins={0: 1},
         node_choice=LEAST,
         gang=False,
+        pod_priority=False,
         want=["n1"],
     ),
     BindCase(
         name="PinnedWaitsForRoom",
         reason="A pod pinned to GPUs something else still holds waits for them.",
         nodes=[8, 0],
-        pods=[(1, 8)],
+        pods=[(1, 8, 0)],
         pins={0: 0},
         node_choice=LEAST,
         gang=False,
+        pod_priority=False,
         want=[None],
     ),
     BindCase(
         name="UnpinnedAvoidsReservation",
         reason="An unpinned pod can't take GPUs reserved for a pinned pod, so it binds to the other node.",
         nodes=[0, 0],
-        pods=[(2, 8), (1, 8)],
+        pods=[(2, 8, 0), (1, 8, 0)],
         pins={1: 0},
         node_choice=LEAST,
         gang=False,
+        pod_priority=False,
         want=["n1", "n0"],
+    ),
+    BindCase(
+        name="FirstComeFirstBound",
+        reason="Without pod priority, the older pod binds first, though the younger has higher priority.",
+        nodes=[0],
+        pods=[(1, 8, 100), (2, 8, 1000)],
+        pins={},
+        node_choice=LEAST,
+        gang=False,
+        pod_priority=False,
+        want=["n0", None],
+    ),
+    BindCase(
+        name="HighestPriorityFirst",
+        reason="With pod priority, the higher priority pod binds first, though it's younger.",
+        nodes=[0],
+        pods=[(1, 8, 100), (2, 8, 1000)],
+        pins={},
+        node_choice=LEAST,
+        gang=False,
+        pod_priority=True,
+        want=[None, "n0"],
+    ),
+    BindCase(
+        name="OrdersNeverPreempts",
+        reason="A higher priority pod that doesn't fit lets a lower one bind, and never evicts it.",
+        nodes=[4],
+        pods=[(1, 8, 1000), (2, 4, 10)],
+        pins={},
+        node_choice=LEAST,
+        gang=False,
+        pod_priority=True,
+        want=[None, "n0"],
+    ),
+    BindCase(
+        name="GangByPriority",
+        reason="With gang and pod priority, the higher priority replica's pods bind first.",
+        nodes=[0, 8],
+        pods=[(1, 8, 100), (2, 8, 1000)],
+        pins={},
+        node_choice=LEAST,
+        gang=True,
+        pod_priority=True,
+        want=[None, "n0"],
     ),
 ]
 
 
 @pytest.mark.parametrize("case", BIND_CASES, ids=lambda case: case.name)
 def test_bind(case: BindCase) -> None:
-    """A cluster binds pending pods by its node choice, gang setting and pins."""
+    """A cluster binds pending pods by its node choice, gang setting, pod priority and pins."""
     sim = engine.Sim()
     nodes = [_node(name=f"n{i}", allocated=a) for i, a in enumerate(case.nodes)]
     pool = kube.Pool("p", "H100", 8, len(nodes), len(nodes), nodes, len(nodes))
-    cluster = kube.Cluster(sim, "c", [pool], kube.Config(node_choice=case.node_choice, gang=case.gang), Recorder(sim))
-    pods = [kube.Pod(id=i, replica=r, pool="p", gpus=g) for i, (r, g) in enumerate(case.pods)]
+    cluster = kube.Cluster(
+        sim,
+        "c",
+        [pool],
+        kube.Config(node_choice=case.node_choice, gang=case.gang, pod_priority=case.pod_priority),
+        Recorder(sim),
+    )
+    pods = [kube.Pod(id=i, replica=r, pool="p", gpus=g, priority=q) for i, (r, g, q) in enumerate(case.pods)]
     for pod, node in case.pins.items():
         cluster.reserve(pods[pod], nodes[node])
     cluster.add(pods)
