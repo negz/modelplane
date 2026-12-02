@@ -60,6 +60,7 @@ zero over 10 seeds. `--json` writes every run's metrics.
 | `workload.py` | Replica shapes, the catalog, and demand generation. |
 | `fleet.py` | Deployments, replicas and their lifecycle, and the `Scheduler` protocol variants implement. |
 | `today.py` | Variant A. |
+| `plan.py` | A fleet scheduler's ledger, fit prediction and victim choice, and B's pass, as functions of a snapshot. |
 | `central.py` | Variants B and C. |
 | `metrics.py` | GPU-use sampling and the end-of-run summary. |
 | `scenarios.py` | The fleet and the scenarios. |
