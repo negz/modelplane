@@ -9,8 +9,8 @@ The question it exists to answer: does one fleet scheduler that makes decisions
 one at a time, against a view that includes its own recent decisions, fix
 misplacement on its own (variant B)? Or does each cluster also need to confirm
 and reserve a placement against its live nodes before the fleet commits to it
-(variant C)? Variant A, Modelplane's scheduler today, is to be added as an
-adapter that drives the real `schedule()`.
+(variant C)? Variant A, Modelplane's scheduler today, drives the real
+`schedule()` from compose-model-deployment, for comparison.
 
 ## Running it
 
@@ -28,11 +28,13 @@ nix run .#fleetsim -- --scenario baseline failures \
 nix run .#test -- fleetsim
 ```
 
-The simulator uses only the standard library, so `python3 -m hack.fleetsim`
-works too. `--help` lists the toggles: `--cluster-gang`, `--no-priority`,
-`--no-correction`, `--oversubscription`, `--seeds`, `--days` and `--jobs`. A
-run of the baseline, 12 simulated hours of warm-up and 3 days measured, takes
-about half a minute. Runs go in parallel, one per CPU.
+Variant A imports compose-model-deployment's scheduler and the generated
+models, so run the simulator through Nix, which puts both on its path. `--help`
+lists the toggles: `--cluster-gang`, `--no-priority`, `--no-correction`,
+`--oversubscription`, `--seeds`, `--days` and `--jobs`. A run of the baseline,
+12 simulated hours of warm-up and 3 days measured, takes about half a minute
+for B or C, and about ten minutes for A, which runs the real scheduler every
+reconcile. Runs go in parallel, one per CPU.
 
 The output is a markdown section per scenario, with a table per goal. Each
 cell is the mean and standard deviation across seeds. `--json` writes every
@@ -47,6 +49,7 @@ run's metrics, which include some the tables leave out.
 | `kube.py` | A cluster: nodes, pools, its scheduler, autoscaler, failures and published view. |
 | `workload.py` | Replica shapes, the catalog, and demand generation. |
 | `fleet.py` | Deployments, replicas and their lifecycle, and the `Scheduler` protocol variants implement. |
+| `today.py` | Variant A. |
 | `central.py` | Variants B and C. |
 | `metrics.py` | GPU-use sampling and the end-of-run summary. |
 | `scenarios.py` | The fleet and the scenarios. |
@@ -138,6 +141,38 @@ bound it's Starting, so they count as loading.
 Variants share everything above and differ only in how they place replicas.
 Each implements `fleet.Scheduler`, and `run.SCHEDULERS` names them.
 
+**A: today.** Each deployment schedules its own replicas by calling
+`schedule()` from compose-model-deployment, unchanged, with the objects that
+function would read. A deployment reconciles when its desired replicas change,
+and whenever any cluster's published view changes while it has replicas it
+couldn't place. Each reconcile starts after its own delay, drawn uniformly from
+0 to 30 seconds. A deployment triggered while it has a reconcile queued joins
+it, and one triggered while its reconcile runs reconciles again after.
+
+A reconcile reads a snapshot when it starts: an InferenceCluster per cluster,
+built from its published view, and a ModelReplica per placed replica. It hands
+them and the ModelDeployment to `schedule()`, and 3 seconds later applies the
+result: it deletes the replicas `schedule()` dropped, and creates a
+ModelReplica for each new candidate. Reconciles of different deployments that
+overlap read the same snapshot, so they can place onto the same free GPUs. A
+created replica's pods appear on its cluster after the creation delay, and the
+cluster binds them by its own node choice. Nothing preempts, corrects or moves
+a replica. One whose pods can't bind stays on its cluster.
+
+The objects are what Modelplane publishes. A pool's devices are 8 or 4 GPUs of
+one DeviceClass with its kind as product name, and each member's nodeSelector
+selects that product by CEL. A pool's `nodes` is its maximum, `observedNodes`
+its nodes ready or not, and `nodesByFreeDevices` the histogram of its ready
+nodes' free GPUs. The cluster agent records when it first sees each claim
+allocated, which here is when its pod binds. A pool's `lastAllocationTime` is
+the last bind on the pool its view shows. A replica's status is the agent's
+report as of an observation lag ago: `ModelPodsScheduled` once every pod has
+bound, and for each pool the latest its pods there bound.
+
+When a deployment's desired replicas drop, its replicas A never placed go at
+once, newest first, since Modelplane has no object for them. Placed replicas go
+when a reconcile's `schedule()` drops them.
+
 **B: one fleet scheduler, predicted fit.** A pass over the Waiting replicas
 runs 5 seconds after anything that could let one fit: a replica starts
 waiting, or a published view shows more room. It takes replicas in priority
@@ -193,8 +228,8 @@ if it has room, including room the pool could grow into. Otherwise it
 withdraws the replica's admission. C has no correction.
 
 **Toggles.** `--no-priority` orders the queue oldest first and turns
-preemption off. `--no-correction` turns B's correction off. `--cluster-gang`
-and `--node-choice` change every cluster.
+preemption off. `--no-correction` turns B's correction off. A has neither.
+`--cluster-gang` and `--node-choice` change every cluster.
 
 ## Metrics
 
@@ -207,7 +242,7 @@ and `--node-choice` change every cluster.
 | 4 | Preemptions, corrections, withdrawals and replicas that lost pods to failures, and the GPU-hours spent loading because of each. |
 | 5 | The longest any replica waited to first serve, counting a replica that never did up to its removal or the end. Replicas not serving at the end that have waited over an hour. |
 | 7 | Post-training GPU-hours kept by checkpoints, and jobs completed. |
-| Cost | Scheduler passes, assignments, admission attempts and refusals. |
+| Cost | Reconciles (A), scheduler passes, assignments, admission attempts and refusals. |
 
 Counters and GPU-hours cover only the measured period, after the warm-up.
 
@@ -231,6 +266,20 @@ example `--scenario autoscaled post-training --oversubscription 0.9`.
 
 Where the spec was silent or ambiguous, the simulator does the following.
 
+- **A's Waiting replicas are unmet demand.** Modelplane has no object for a
+  replica it couldn't place, only `spec.replicas`, so a new candidate takes the
+  oldest Waiting replica.
+- **A's reconcile takes 3 seconds** from reading its snapshot to its writes,
+  for a function call and its applies. The spec has reconciles run
+  concurrently but gives no duration. This window is what lets two
+  deployments place onto the same GPUs, so A's overcommitment scales with it.
+- **A's post-training jobs are deployments of one replica** until they finish.
+  Modelplane has no equivalent of a job today.
+- **A reconciles on its deployment's and clusters' changes only.** In
+  Modelplane a change to any ModelReplica's status reconciles every
+  deployment too.
+- **A replica's status lags as a cluster's does**, by the observation lag,
+  though in Modelplane the two travel separately.
 - **B's preemption is node-level, against its beliefs.** The spec has B use
   "the same predicted view" for preemption, and C be node-aware. B's predicted
   view is per node, so B credits a victim's GPUs to the nodes it predicted the
@@ -296,33 +345,3 @@ Where the spec was silent or ambiguous, the simulator does the following.
   except provisioning and the round trips and delays above.
 - Clusters never fail as a whole, and the fleet's view of a cluster is never
   lost, only late.
-
-## Adding variant A
-
-Variant A drives the real `schedule()` in
-`functions/compose-model-deployment/function/scheduling.py`. It plugs in as a
-`fleet.Scheduler` registered in `run.SCHEDULERS`, without changes to the core:
-
-- Every wanted replica starts Waiting in the fleet. For A that's unmet demand.
-  A reconcile assigns the deployment's Waiting replicas to the clusters and
-  pools `schedule()` returns, with `Fleet.assign`, which applies the creation
-  delay. Placement is then permanent: A never unassigns, so a replica whose pods
-  can't bind stays Assigned.
-- `wanted` and `published` are A's triggers. Each schedules a reconcile of the
-  deployments that want more replicas, after a delay drawn from the random
-  stream `SCHEDULERS` hands it. Reconciles of different deployments read the
-  same state independently, so they can double-book.
-- A reconcile builds `schedule()`'s inputs from `Cluster.view`, which lags the
-  live state, and the fleet's replicas. A pool's `nodesByFreeDevices` comes
-  from `PoolView.free`, `observedNodes` and `nodes` from `observed_nodes` and
-  `max_nodes`, and `lastAllocationTime` from the bind times of the pods in
-  `PoolView.held`. A replica's `ModelPodsScheduled` condition and per-pool
-  `lastAllocationTime` come from its pods.
-- `scale_down` applies `schedule()`'s rule, `pods_lost` calls
-  `Fleet.recreate`, and `scale_up_failed` does nothing.
-
-`schedule()` imports the generated models in `schemas/python` and the
-function's own `function` package. That's why the simulator's type check and
-tests run against a venv of their own (`fleetsimVenv` in `nix/checks.nix`, and
-the venvs in `nix/apps.nix`): adding `compose-model-deployment` to those makes
-both importable, without the rest of `hack/` needing them.

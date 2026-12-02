@@ -61,6 +61,8 @@ class Deployment:
     priority: int
     shape: workload.Shape
     replicas: list["Replica"] = dataclasses.field(default_factory=list)
+    # Replicas wanted. A scheduler may keep more until it chooses which to remove.
+    desired: int = 0
     # Seconds of running a job needs, or None for a serving deployment.
     work: float | None = None
     # Seconds of running a job has kept, as of its last checkpoint.
@@ -103,7 +105,7 @@ class Scheduler(typing.Protocol):
         ...
 
     def scale_down(self, deployment: Deployment, n: int) -> list[Replica]:
-        """Choose n of a deployment's replicas to remove."""
+        """Choose up to n of a deployment's replicas to remove now. The scheduler removes any others itself, later."""
         ...
 
     def removed(self, replica: Replica) -> None:
@@ -180,6 +182,7 @@ class Fleet:
         """Create Waiting replicas, or remove the ones the scheduler chooses, to have desired replicas."""
         if deployment.ended:
             return
+        deployment.desired = desired
         for _ in range(desired - len(deployment.replicas)):
             replica = Replica(
                 id=next(self._ids), deployment=deployment, wanted_at=self.sim.now, waiting_since=self.sim.now

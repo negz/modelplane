@@ -12,9 +12,12 @@
 let
   vale = import ./vale.nix { inherit pkgs self; };
 
-  # What the fleet scheduling simulator's tests import, beyond the standard
-  # library.
-  fleetsimVenv = pythonSet.mkVirtualEnv "fleetsim-env" { pytest = [ ]; };
+  # What the fleet scheduling simulator's tests import. Variant A drives
+  # compose-model-deployment's scheduler, which brings the generated models.
+  fleetsimVenv = pythonSet.mkVirtualEnv "fleetsim-env" {
+    compose-model-deployment = [ ];
+    pytest = [ ];
+  };
 
   # Each function exports a 'function' Python module, so tests must run from
   # a directory where that module is importable via the venv, and one pytest

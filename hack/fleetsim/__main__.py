@@ -65,6 +65,7 @@ TABLES: list[tuple[str, list[tuple[str, str]]]] = [
         [
             ("useful GPU-h", "post_training_useful_gpu_hours"),
             ("jobs completed", "jobs_completed"),
+            ("reconciles", "reconciles"),
             ("passes", "passes"),
             ("assignments", "assignments"),
             ("admission attempts", "admission_attempts"),

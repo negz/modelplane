@@ -21,6 +21,7 @@ counts and post-training jobs for a given seed.
 
 import dataclasses
 import random
+import typing
 
 HOUR = 3600.0
 DAY = 24 * HOUR
@@ -35,16 +36,18 @@ POST_TRAINING = 10
 
 PRIORITY_CLASSES = {PRODUCTION: "production", STANDARD: "standard", DEV: "dev", POST_TRAINING: "post-training"}
 
-ROLE_STANDALONE = "Standalone"
-ROLE_LEADER = "Leader"
-ROLE_WORKER = "Worker"
+# A member's role, as a ModelDeployment names it.
+Role = typing.Literal["Standalone", "Leader", "Worker"]
+ROLE_STANDALONE: Role = "Standalone"
+ROLE_LEADER: Role = "Leader"
+ROLE_WORKER: Role = "Worker"
 
 
 @dataclasses.dataclass(frozen=True)
 class Member:
     """A Standalone or Leader member is one pod. A Worker member is pods pods."""
 
-    role: str
+    role: Role
     pods: int
     gpus: int
 

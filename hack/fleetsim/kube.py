@@ -91,6 +91,8 @@ class Pool:
     obtainable: int = 0
     # The autoscaler won't try to grow the pool again until then.
     backoff_until: float = 0.0
+    # When a pod last bound to one of the pool's nodes, or None if none has.
+    last_bound: float | None = None
 
     def autoscaled(self) -> bool:
         """Whether the autoscaler manages the pool's node count."""
@@ -115,6 +117,8 @@ class PoolView:
     free: tuple[tuple[str, int], ...]
     # Pods holding GPUs on the pool's ready nodes: bound or pinned.
     held: frozenset[int]
+    # When a pod last bound to one of the pool's nodes, or None if none has.
+    last_bound: float | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -281,6 +285,7 @@ class Cluster:
             node.reserved -= pod.gpus
         pod.node = node
         pod.bound_at = self.sim.now
+        self.pools[pod.pool].last_bound = self.sim.now
         node.pods.append(pod)
         node.allocated += pod.gpus
         node.empty_since = None
@@ -442,6 +447,7 @@ class Cluster:
                     observed_nodes=len(pool.nodes),
                     free=tuple((n.name, max(n.free(), 0)) for n in ready),
                     held=frozenset(p.id for n in ready for p in n.pods + n.pinned),
+                    last_bound=pool.last_bound,
                 )
             )
         return ClusterView(time=self.sim.now, pools=tuple(pools))

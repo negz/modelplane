@@ -315,7 +315,10 @@
           pytest = [ ];
         };
       }) functionNames;
-      fleetsimVenv = pythonSet.mkVirtualEnv "fleetsim-env" { pytest = [ ]; };
+      fleetsimVenv = pythonSet.mkVirtualEnv "fleetsim-env" {
+        compose-model-deployment = [ ];
+        pytest = [ ];
+      };
       cases = pkgs.lib.concatMapStrings (v: ''
         ${v.name}) python=${v.venv}/bin/python tests=functions/${v.name}/tests ;;
       '') venvs;
@@ -379,7 +382,8 @@
   fleetsim =
     { pythonSet }:
     let
-      venv = pythonSet.mkVirtualEnv "fleetsim-run-env" { };
+      # Variant A drives compose-model-deployment's scheduler.
+      venv = pythonSet.mkVirtualEnv "fleetsim-run-env" { compose-model-deployment = [ ]; };
     in
     {
       type = "app";

@@ -24,7 +24,7 @@ import dataclasses
 import functools
 import random
 
-from hack.fleetsim import central, engine, fit, fleet, kube, metrics, scenarios, workload
+from hack.fleetsim import central, engine, fit, fleet, kube, metrics, scenarios, today, workload
 
 # How often the sampler measures GPU use.
 SAMPLE_INTERVAL = 60.0
@@ -45,6 +45,11 @@ class Variant:
 SchedulerFactory = collections.abc.Callable[[engine.Sim, fleet.Fleet, Variant, random.Random], fleet.Scheduler]
 
 
+def _today(sim: engine.Sim, f: fleet.Fleet, _: Variant, rng: random.Random) -> fleet.Scheduler:
+    """Variant A, which has no toggles of its own."""
+    return today.Today(sim, f, today.Config(), rng)
+
+
 def _central(sim: engine.Sim, f: fleet.Fleet, variant: Variant, _: random.Random, *, confirm: bool) -> fleet.Scheduler:
     """Variant B, or C if confirm."""
     config = central.Config(confirm=confirm, priority=variant.priority, correction=variant.correction)
@@ -52,6 +57,7 @@ def _central(sim: engine.Sim, f: fleet.Fleet, variant: Variant, _: random.Random
 
 
 SCHEDULERS: dict[str, SchedulerFactory] = {
+    "A": _today,
     "B": functools.partial(_central, confirm=False),
     "C": functools.partial(_central, confirm=True),
 }

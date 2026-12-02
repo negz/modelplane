@@ -161,6 +161,7 @@ def summarize(f: fleet.Fleet, sampler: Sampler, start: float, end: float) -> dic
         "failure_restarts",
         "scale_up_failures",
         "jobs_completed",
+        "reconciles",
         "passes",
         "assignments",
         "admission_attempts",
