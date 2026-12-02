@@ -69,8 +69,16 @@ def _parser() -> argparse.ArgumentParser:
         choices=["on", "off"],
         help="Whether clusters bind pending pods by priority. Default on for B and C, off for A.",
     )
-    parser.add_argument("--reconcile-workers", type=int, default=100, help="A's reconciles running at once.")
-    parser.add_argument("--reconcile-duration", type=float, default=3.0, help="Seconds each of A's reconciles takes.")
+    parser.add_argument("--reconcile-workers", type=int, default=100, help="A's and D's reconciles running at once.")
+    parser.add_argument(
+        "--reconcile-duration", type=float, default=3.0, help="Seconds each of A's and D's reconciles takes."
+    )
+    parser.add_argument(
+        "--claim-settle",
+        type=float,
+        default=run.CLAIM_SETTLE,
+        help="Seconds after D-claim writes a claim before a reconcile may assign it.",
+    )
     parser.add_argument(
         "--observation-lag",
         type=float,
@@ -98,6 +106,7 @@ def main() -> None:
             pod_priority=None if args.pod_priority is None else args.pod_priority == "on",
             reconcile_workers=args.reconcile_workers,
             reconcile_duration=args.reconcile_duration,
+            claim_settle=args.claim_settle,
             observation_lag=args.observation_lag,
         )
         for choice in args.node_choice
@@ -115,8 +124,9 @@ def main() -> None:
         s = scenarios.SCENARIOS[name]
         chosen.append(dataclasses.replace(s, days=args.days, demand=dataclasses.replace(s.demand, **demand)))
     jobs = [Job(s, v, seed) for s in chosen for v in variants for seed in range(1, args.seeds + 1)]
-    # Variant A's runs take far longer than the others', so start them first.
-    order = sorted(range(len(jobs)), key=lambda i: jobs[i].variant.name != "A")
+    # Runs of variants that reconcile every deployment take far longer than the
+    # others', so start them first.
+    order = sorted(range(len(jobs)), key=lambda i: jobs[i].variant.name not in run.RECONCILED)
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
         done = dict(zip(order, pool.map(_run, [jobs[i] for i in order]), strict=True))
     results = [done[i] for i in range(len(jobs))]

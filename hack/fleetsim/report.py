@@ -71,6 +71,8 @@ TABLES: list[tuple[str, list[tuple[str, str, int]]]] = [
             ("preemptions per day", "preemptions_per_day", LESS),
             ("corrections", "corrections", LESS),
             ("withdrawals", "withdrawals", LESS),
+            ("step-asides", "step_asides", LESS),
+            ("step-asides plans disagreed on", "preemptions_disagreed", LESS),
             ("failure restarts", "failure_restarts", LESS),
             ("loading GPU-h, preempted", "loading_gpu_hours_preempted", LESS),
             ("loading GPU-h, corrected", "loading_gpu_hours_corrected", LESS),
@@ -89,6 +91,9 @@ TABLES: list[tuple[str, list[tuple[str, str, int]]]] = [
             ("reconciles", "reconciles", LESS),
             ("passes", "passes", LESS),
             ("assignments", "assignments", LESS),
+            ("plan work (replicas planned)", "plan_work", LESS),
+            ("claims written", "claims_written", LESS),
+            ("claims released", "claims_released", LESS),
             ("admission attempts", "admission_attempts", LESS),
             ("admission refusals", "admission_refusals", LESS),
         ],
@@ -109,8 +114,10 @@ def label(v: run.Variant) -> str:
         flags.append("no observe pods")
     if v.pod_priority is not None and v.pod_priority != run.POD_PRIORITY[v.name]:
         flags.append("pod priority" if v.pod_priority else "no pod priority")
-    if v.name == "A" and (v.reconcile_workers, v.reconcile_duration) != (100, 3.0):
+    if v.name in run.RECONCILED and (v.reconcile_workers, v.reconcile_duration) != (100, 3.0):
         flags.append(f"{v.reconcile_workers} workers, {v.reconcile_duration:g}s reconciles")
+    if v.name == "D-claim" and v.claim_settle != run.CLAIM_SETTLE:
+        flags.append(f"{v.claim_settle:g}s claim settle")
     if v.observation_lag != run.OBSERVATION_LAG:
         flags.append(f"{v.observation_lag:g}s lag")
     return f"{v.name} ({', '.join(flags)})"

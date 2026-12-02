@@ -26,13 +26,16 @@ import dataclasses
 import functools
 import random
 
-from hack.fleetsim import central, engine, fit, fleet, kube, metrics, scenarios, today, workload
+from hack.fleetsim import central, engine, fit, fleet, kube, metrics, scenarios, shared, today, workload
 
 # How often the sampler measures GPU use.
 SAMPLE_INTERVAL = 60.0
 
 # How long a cluster's view takes to reach the fleet by default.
 OBSERVATION_LAG = 15.0
+
+# How long after a claim is written D-claim may assign it, by default.
+CLAIM_SETTLE = 10.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -48,9 +51,11 @@ class Variant:
     # Whether clusters bind pending pods by priority, or None for the
     # variant's default in POD_PRIORITY.
     pod_priority: bool | None = None
-    # Variant A: reconciles running at once, and how long each takes.
+    # Variants A and D: reconciles running at once, and how long each takes.
     reconcile_workers: int = 100
     reconcile_duration: float = 3.0
+    # Variant D-claim: how long after a claim is written a reconcile must start to assign it.
+    claim_settle: float = CLAIM_SETTLE
     # Seconds before a cluster's view reaches the fleet.
     observation_lag: float = OBSERVATION_LAG
 
@@ -73,15 +78,34 @@ def _central(sim: engine.Sim, f: fleet.Fleet, variant: Variant, *, confirm: bool
     return central.Central(sim, f, config)
 
 
+def _shared(sim: engine.Sim, f: fleet.Fleet, variant: Variant, *, mode: shared.Mode) -> fleet.Scheduler:
+    """Variant D, assigning at once or claiming first."""
+    config = shared.Config(
+        mode=mode,
+        workers=variant.reconcile_workers,
+        reconcile_duration=variant.reconcile_duration,
+        claim_settle=variant.claim_settle,
+        priority=variant.priority,
+        correction=variant.correction,
+        observe_pods=variant.observe_pods,
+    )
+    return shared.Shared(sim, f, config)
+
+
 # Whether each variant's clusters bind pending pods by priority by default.
 # Modelplane sets no pod priority today, so A's don't.
-POD_PRIORITY = {"A": False, "B": True, "C": True}
+POD_PRIORITY = {"A": False, "B": True, "C": True, "D-order": True, "D-claim": True}
 
 SCHEDULERS: dict[str, SchedulerFactory] = {
     "A": _today,
     "B": functools.partial(_central, confirm=False),
     "C": functools.partial(_central, confirm=True),
+    "D-order": functools.partial(_shared, mode=shared.Mode.ORDER),
+    "D-claim": functools.partial(_shared, mode=shared.Mode.CLAIM),
 }
+
+# The variants whose deployments each reconcile from Crossplane's work queue.
+RECONCILED = ("A", "D-order", "D-claim")
 
 
 def simulate(scenario: scenarios.Scenario, variant: Variant, seed: int) -> dict[str, float]:

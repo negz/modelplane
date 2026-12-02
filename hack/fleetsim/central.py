@@ -94,15 +94,7 @@ class Central:
 
     def scale_down(self, deployment: fleet.Deployment, n: int) -> list[fleet.Replica]:
         """Remove Waiting replicas first, then ones not serving yet, then the most recently started."""
-
-        def order(r: fleet.Replica) -> tuple[int, float, int]:
-            if r.state in (fleet.State.WAITING, fleet.State.DRAINING):
-                return (0, -r.wanted_at, -r.id)
-            if r.serving_since is None:
-                return (1, -(r.assigned_at or 0), -r.id)
-            return (2, -r.serving_since, -r.id)
-
-        return sorted(deployment.replicas, key=order)[:n]
+        return removals(deployment, n)
 
     def removed(self, replica: fleet.Replica) -> None:
         """Forget a removed replica."""
@@ -232,7 +224,7 @@ class Central:
                 plan.Cluster(
                     name=c.name,
                     node_choice=c.config.node_choice,
-                    view=c.view,
+                    pools=c.view.pools,
                     blocked=frozenset(p for p in c.pools if self._blocked(c.name, p)),
                 )
                 for c in self.fleet.clusters
@@ -287,6 +279,7 @@ class Central:
         once the victims are gone.
         """
         p = plan.plan(self._snapshot(), priority=self.config.priority, observe=self.config.observe_pods)
+        self.fleet.count("plan_work", p.planned)
         self.holds = {i: h for i, h in self.holds.items() if i in p.holds}
         for i, target in p.placed.items():
             hold = p.preempting.get(i)
@@ -310,6 +303,7 @@ class Central:
         tried: set[int] = set()
         hopeless: set[tuple[workload.Shape, int]] = set()
         queue = self._queue(tried)
+        self.fleet.count("plan_work", len(queue))
         while queue:
             replica = queue.pop(0)
             if replica.state != fleet.State.WAITING:
@@ -461,3 +455,20 @@ class Central:
 def _growth_pods(replica: fleet.Replica, pool: str) -> list[kube.Pod]:
     """A C replica's pods on a pool that were admitted against nodes the pool didn't have ready."""
     return [p for p in replica.pods if p.pool == pool and p.node is None and p.pin is None]
+
+
+def removals(deployment: fleet.Deployment, n: int) -> list[fleet.Replica]:
+    """The n of a deployment's replicas to remove.
+
+    Waiting replicas go first, then ones not serving yet, then the most
+    recently started.
+    """
+
+    def order(r: fleet.Replica) -> tuple[int, float, int]:
+        if r.state in (fleet.State.WAITING, fleet.State.DRAINING):
+            return (0, -r.wanted_at, -r.id)
+        if r.serving_since is None:
+            return (1, -(r.assigned_at or 0), -r.id)
+        return (2, -r.serving_since, -r.id)
+
+    return sorted(deployment.replicas, key=order)[:n]

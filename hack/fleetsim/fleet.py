@@ -164,6 +164,10 @@ class Fleet:
         # Every replica there has been.
         self.history: list[Replica] = []
         self.counters: collections.defaultdict[str, float] = collections.defaultdict(float)
+        # Changes whenever a replica comes or goes, or its state or pods
+        # change, so a scheduler can tell whether what it last saw of the
+        # replicas is still current.
+        self.version = 0
         self._ids = itertools.count()
 
     def add_cluster(self, name: str, pools: list[kube.Pool], config: kube.Config) -> kube.Cluster:
@@ -205,6 +209,7 @@ class Fleet:
             )
             deployment.replicas.append(replica)
             self.replicas[replica.id] = replica
+            self.version += 1
             self.history.append(replica)
             self._scheduler().wanted(replica)
         if desired < len(deployment.replicas):
@@ -276,6 +281,7 @@ class Fleet:
                 replica.cluster.reserve(pod, node)
             new.append(pod)
         replica.pods += new
+        self.version += 1
         replica.cluster.add(new)
 
     def unassign(self, replica: Replica, cause: Cause) -> None:
@@ -322,6 +328,7 @@ class Fleet:
         replica.removed_at = self.sim.now
         replica.deployment.replicas.remove(replica)
         del self.replicas[replica.id]
+        self.version += 1
         self._scheduler().removed(replica)
 
     def _stop(self, replica: Replica) -> None:
@@ -345,6 +352,7 @@ class Fleet:
         if replica.state not in UNBOUND and state in UNBOUND:
             replica.unbound_since = self.sim.now
         replica.state = state
+        self.version += 1
 
     def _serve(self, replica: Replica) -> None:
         """A replica's cold start finished."""
@@ -398,6 +406,7 @@ class Fleet:
                 continue
             lost = [p for p in pods if p.replica == replica_id]
             replica.pods = [p for p in replica.pods if p not in lost]
+            self.version += 1
             if replica.state == State.DRAINING:
                 continue
             self._stop(replica)

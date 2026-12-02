@@ -78,6 +78,8 @@ class Replica:
     assigned_at: float | None
     serving_since: float | None
     pods: tuple[Pod, ...]
+    # Variant D: where a Waiting replica has claimed a place, if it has.
+    claim: Target | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,7 +105,8 @@ class Cluster:
 
     name: str
     node_choice: fit.NodeChoice
-    view: kube.ClusterView
+    # Its pools, as it last published them.
+    pools: tuple[kube.PoolView, ...]
     # Pools not to count on growing: their autoscaler is backing off from a
     # failed scale-up.
     blocked: frozenset[str]
@@ -118,7 +121,9 @@ class Snapshot:
     holds: tuple[Hold, ...]
 
 
-def replica(r: fleet.Replica, node: collections.abc.Callable[[kube.Pod], str | None]) -> Replica:
+def replica(
+    r: fleet.Replica, node: collections.abc.Callable[[kube.Pod], str | None], claim: Target | None = None
+) -> Replica:
     """A replica as a scheduler knows it, believing node(pod) of each pod the view doesn't show."""
     return Replica(
         id=r.id,
@@ -131,6 +136,7 @@ def replica(r: fleet.Replica, node: collections.abc.Callable[[kube.Pod], str | N
         assigned_at=r.assigned_at,
         serving_since=r.serving_since,
         pods=tuple(Pod(id=p.id, pool=p.pool, gpus=p.gpus, node=node(p)) for p in r.pods),
+        claim=claim,
     )
 
 
@@ -190,7 +196,7 @@ def ledger(snapshot: Snapshot, *, observe: bool) -> Ledger:
         choice[c.name] = c.node_choice
         out.pools[c.name] = {}
         out.held[c.name] = set()
-        for pool in c.view.pools:
+        for pool in c.pools:
             names: list[str | None] = [name for name, _ in pool.free]
             free = [f for _, f in pool.free]
             if pool.name not in c.blocked:
@@ -251,7 +257,7 @@ def apply(hold: Hold, ledger: Ledger) -> None:
 
 def _kinds(c: Cluster) -> dict[str, str]:
     """The GPU kind of each of a cluster's pools."""
-    return {p.name: p.gpu_kind for p in c.view.pools}
+    return {p.name: p.gpu_kind for p in c.pools}
 
 
 def fits(
@@ -307,7 +313,7 @@ def victim_options(
         if not candidates:
             continue
         kinds = _kinds(c)
-        size = {p.name: p.gpus_per_node for p in c.view.pools}
+        size = {p.name: p.gpus_per_node for p in c.pools}
         slots = {name: s for name, s in ledger.pools[c.name].items() if kinds[name] == shape.gpu_kind}
 
         def place(
@@ -392,14 +398,21 @@ class Plan:
     preempting: dict[int, Hold]
     # The snapshot's holds that are in force, by preemptor id.
     holds: dict[int, Hold]
+    # Variant D: the claims the plan keeps, and those that lose to a
+    # higher-ordered claim.
+    kept: frozenset[int]
+    lost: frozenset[int]
 
 
 def plan(snapshot: Snapshot, *, priority: bool, observe: bool) -> Plan:
     """Try to place each Waiting replica once, best first, against the snapshot's ledger.
 
     Replicas come in priority order, then oldest first, or with priority off
-    oldest first. Each takes the best cluster it fits, or with priority,
-    preempts strictly lower priority replicas to fit.
+    oldest first. Claimed replicas are charged first, in that order, each on
+    the nodes it claimed. A claim that no longer fits there loses, and its
+    replica is planned like any other. Each other replica takes the best
+    cluster it fits, or with priority, preempts strictly lower priority
+    replicas to fit.
     Once a replica of a shape and priority fits nowhere and can't preempt,
     the rest of that shape and priority are skipped: nothing the pass does
     gives them more room.
@@ -420,12 +433,15 @@ def plan(snapshot: Snapshot, *, priority: bool, observe: bool) -> Plan:
     def load(deployment: str, c: str) -> int:
         return sum(1 for i in by_deployment[deployment] if placed_on.get(i) == c)
 
+    kept = {r.id for r in queue if r.claim is not None and _charge(led, r.claim, r.shape)}
+    lost = {r.id for r in queue if r.claim is not None and r.id not in kept}
+
     placed: dict[int, Target] = {}
     preempting: dict[int, Hold] = {}
     hopeless: set[tuple[workload.Shape, int]] = set()
     for r in queue:
         key = (r.shape, r.priority)
-        if key in hopeless:
+        if r.id in kept or key in hopeless:
             continue
         found = fits(snapshot.clusters, led, r.shape, lambda c, r=r: load(r.deployment, c))
         if found:
@@ -462,4 +478,28 @@ def plan(snapshot: Snapshot, *, priority: bool, observe: bool) -> Plan:
         placed=placed,
         preempting=preempting,
         holds=led.holds,
+        kept=frozenset(kept),
+        lost=frozenset(lost),
     )
+
+
+def _charge(ledger: Ledger, claim: Target, shape: workload.Shape) -> bool:
+    """Charge a claim to the nodes it names, if they all have room for its pods.
+
+    A node named None is any node the pool could still add.
+    """
+    pools = ledger.pools[claim.cluster]
+    trial = {name: list(pools[name].free) for name in claim.pools}
+    for pool, names, gpus in zip(claim.pools, claim.nodes, shape.engine_pods(), strict=True):
+        slots, free = pools[pool], trial[pool]
+        for name, g in zip(names, gpus, strict=True):
+            if name is None:
+                i = next((j for j, n in enumerate(slots.names) if n is None and free[j] >= g), None)
+            else:
+                i = slots.index(name)
+            if i is None or free[i] < g:
+                return False
+            free[i] -= g
+    for name, free in trial.items():
+        pools[name].free = free
+    return True

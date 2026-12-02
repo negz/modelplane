@@ -10,7 +10,10 @@ one at a time, against a view that includes its own recent decisions, fix
 misplacement on its own (variant B)? Or does each cluster also need to confirm
 and reserve a placement against its live nodes before the fleet commits to it
 (variant C)? Variant A, Modelplane's scheduler today, drives the real
-`schedule()` from compose-model-deployment, for comparison.
+`schedule()` from compose-model-deployment, for comparison. Variant D asks
+whether B's benefits survive keeping scheduling in each ModelDeployment's
+composition function: every deployment computes B's plan for the whole fleet,
+and acts only on its own replicas.
 
 ## Running it
 
@@ -34,11 +37,12 @@ Variant A imports compose-model-deployment's scheduler and the generated
 models, so run the simulator through Nix, which puts both on its path. `--help`
 lists the toggles: `--cluster-gang`, `--no-priority`, `--no-correction`,
 `--no-observe-pods`, `--pod-priority`, `--reconcile-workers`,
-`--reconcile-duration`, `--oversubscription`, `--diurnal-amplitude`,
-`--walk-interval`, `--seeds`, `--days` and `--jobs`. A run of the baseline, 12
-simulated hours of warm-up and 3 days measured, takes about half a minute for
-B or C, and a few minutes for A, which runs the real scheduler. Runs go in
-parallel, one per CPU.
+`--reconcile-duration`, `--claim-settle`, `--oversubscription`,
+`--diurnal-amplitude`, `--walk-interval`, `--seeds`, `--days` and `--jobs`. A
+run of the baseline, 12 simulated hours of warm-up and 3 days measured, takes
+about half a minute for B or C, a minute or two for D, which plans the whole
+fleet for many of its reconciles, and a few minutes for A, which runs the real
+scheduler. Runs go in parallel, one per CPU.
 
 The output is a markdown section per scenario, with a table per goal: a row per
 metric and a column per variant. Every variant sees the same workload for a
@@ -62,6 +66,7 @@ zero over 10 seeds. `--json` writes every run's metrics.
 | `today.py` | Variant A. |
 | `plan.py` | A fleet scheduler's ledger, fit prediction and victim choice, and B's pass, as functions of a snapshot. |
 | `central.py` | Variants B and C. |
+| `shared.py` | Variant D. |
 | `metrics.py` | GPU-use sampling and the end-of-run summary. |
 | `scenarios.py` | The fleet and the scenarios. |
 | `run.py` | One run: scenario, variant, seed. `SCHEDULERS` maps variant names to schedulers. |
@@ -286,9 +291,58 @@ When a node fails, the cluster pins the lost pods to other nodes of their pool
 if it has room, including room the pool could grow into. Otherwise it
 withdraws the replica's admission. C has no correction.
 
+**D: a shared plan, computed by every deployment.** Each deployment
+reconciles from the same work queue as A, with the same workers and reconcile
+duration, and the same triggers: any change to a ModelReplica or to a
+cluster's published status queues every deployment. A Waiting replica has a
+ModelReplica too, with no cluster, so every snapshot holds the fleet's whole
+queue. A reconcile reads a snapshot when it starts, and plans the whole fleet
+from it with B's pass (`plan.plan`): B's ledger, prediction, ranking, queue
+order and victim choice. The plan is a function of the snapshot alone. When
+the reconcile ends, it writes only its own deployment's replicas. Another
+deployment sees those writes as soon as they're made, while clusters' views
+lag as they do for every variant.
+
+Nothing is shared between deployments but the objects they read. What they
+coordinate through lives on each replica's object, written only by its own
+deployment: its claim, the node it predicted each pod would bind to, and, for
+a preemptor, the nodes it holds and its victims' pods.
+
+`D-order` assigns a replica the plan places at once. `D-claim` first writes
+its target, its cluster, pools and nodes, on the replica as a claim, with no
+pods. Every plan charges claims, in queue order, to the nodes they name before
+it places anything else, and a claim that no longer fits there, because a
+higher-ordered claim, a placed replica, a hold or the view took the room,
+loses. Its deployment releases it at its next reconcile, which also claims
+wherever that plan places the replica instead. A deployment assigns a claimed
+replica from a reconcile that starts at least `--claim-settle` (10 seconds)
+after the claim was written, if that reconcile's plan keeps the claim.
+
+When a plan has a replica preempt, its deployment assigns it at once, in
+either setting, and records the hold on it. Every plan then treats the hold as
+B does. A victim's deployment drains it when its own plan chooses the replica
+as a victim, or when a hold in force names one of its pods. The two differ
+when reconciles read different snapshots, and then plans can disagree: a
+victim whose deployment's plan chose it can step aside before its preemptor's
+deployment records the hold, and a reconcile that starts between sees the
+victim draining, held by no one, and has the preemptor take someone else. A
+step-aside no hold has named by the time the victim has drained counts as one
+plans disagreed on.
+
+A deployment takes back its own replica whose pods haven't all bound 15
+minutes after it was assigned or lost pods, as B's correction does. It
+requeues itself for that moment, and for when a claim settles, as a
+composition function can.
+
+Most reconciles read a snapshot an earlier one already planned, since nothing
+changed in between, and they share its plan. The snapshot is rebuilt whenever
+a replica, an object or a cluster's published pools change, so reconciles
+share a plan only while they'd read identical snapshots. Plan work still
+counts every reconcile.
+
 **Toggles.** `--no-priority` orders the queue oldest first and turns
-preemption off. `--no-correction` turns B's correction off. A has neither.
-`--cluster-gang` and `--node-choice` change every cluster.
+preemption off. `--no-correction` turns B's and D's correction off. A has
+neither. `--cluster-gang` and `--node-choice` change every cluster.
 
 ## Metrics
 
@@ -302,7 +356,8 @@ preemption off. `--no-correction` turns B's correction off. A has neither.
 | 4 | Preemptions per simulated day, corrections, withdrawals and replicas that lost pods to failures, and the GPU-hours spent loading because of each. Recovering in place after a failure is its own GPU category, so loading after a failure is C's: a replica whose admission its cluster withdrew because a failure left no room, loading wherever it's placed next. |
 | 5 | The longest any replica waited to first serve, counting a replica that never did up to its removal or the end. Replicas not serving at the end that have waited over an hour. |
 | 7 | Post-training GPU-hours kept by checkpoints, and jobs completed. |
-| Cost | Reconciles (A), scheduler passes, assignments, admission attempts and refusals. |
+| 4 | D's step-asides, and of those, the ones plans disagreed on (see variant D). |
+| Cost | Reconciles (A and D), scheduler passes, assignments, admission attempts and refusals. Plan work: the Waiting replicas each plan took from its queue, summed over B's and C's passes, or over every one of D's reconciles. D's claims written, and claims released after losing to another. |
 
 Counters and GPU-hours cover only the measured period, after the warm-up.
 
@@ -409,6 +464,25 @@ Where the spec was silent or ambiguous, the simulator does the following.
   autoscaler doesn't replace them.
 - **Node choice ties are deterministic**, where kube-scheduler breaks them at
   random.
+- **D reads replicas as B does.** A snapshot holds each replica's state and
+  when it started serving as they are, not as a cluster agent would report
+  them an observation lag later, so D and B differ only in who plans and
+  when.
+- **D's Waiting replicas exist from when they're wanted**, and go at once when
+  their deployment scales down, as B's do, rather than at its next
+  reconcile.
+- **D's claims beat later placements.** A plan charges every claim before
+  placing anything, so a claim keeps its room for up to the settle time
+  even from higher priority replicas that arrive after it.
+- **D's victims are named, not found by node.** A hold records its victims'
+  pods, and only those step aside for it. B's holds cover whole nodes, which
+  can host replicas that aren't victims, so a hold displacing whatever its
+  nodes host would preempt them too.
+- **A scale-up failure is cluster status in D.** Every deployment reads that a
+  pool's autoscaler is backing off, as B and C hear it, from the cluster's
+  published status rather than from one another.
+- **D skips a write whose replica changed** since its reconcile's snapshot:
+  removed, no longer Waiting or placed, or with a different claim.
 
 ## Explicit simplifications
 

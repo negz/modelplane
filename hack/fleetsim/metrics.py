@@ -215,6 +215,11 @@ def summarize(f: fleet.Fleet, sampler: Sampler, start: float, end: float) -> dic
         "assignments",
         "admission_attempts",
         "admission_refusals",
+        "plan_work",
+        "claims_written",
+        "claims_released",
+        "step_asides",
+        "preemptions_disagreed",
     ):
         out[counter] = f.counters[counter]
     out["preemptions_per_day"] = f.counters["preemptions"] / ((end - start) / DAY)
