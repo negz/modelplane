@@ -71,6 +71,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--reconcile-workers", type=int, default=100, help="A's reconciles running at once.")
     parser.add_argument("--reconcile-duration", type=float, default=3.0, help="Seconds each of A's reconciles takes.")
+    parser.add_argument(
+        "--observation-lag",
+        type=float,
+        default=run.OBSERVATION_LAG,
+        help="Seconds before a cluster's view reaches the fleet.",
+    )
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="Runs to do at once.")
     parser.add_argument("--json", type=pathlib.Path, help="Also write every run's metrics here.")
     return parser
@@ -92,6 +98,7 @@ def main() -> None:
             pod_priority=None if args.pod_priority is None else args.pod_priority == "on",
             reconcile_workers=args.reconcile_workers,
             reconcile_duration=args.reconcile_duration,
+            observation_lag=args.observation_lag,
         )
         for choice in args.node_choice
         for name in names

@@ -111,6 +111,8 @@ def label(v: run.Variant) -> str:
         flags.append("pod priority" if v.pod_priority else "no pod priority")
     if v.name == "A" and (v.reconcile_workers, v.reconcile_duration) != (100, 3.0):
         flags.append(f"{v.reconcile_workers} workers, {v.reconcile_duration:g}s reconciles")
+    if v.observation_lag != run.OBSERVATION_LAG:
+        flags.append(f"{v.observation_lag:g}s lag")
     return f"{v.name} ({', '.join(flags)})"
 
 

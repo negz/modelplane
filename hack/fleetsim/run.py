@@ -31,6 +31,9 @@ from hack.fleetsim import central, engine, fit, fleet, kube, metrics, scenarios,
 # How often the sampler measures GPU use.
 SAMPLE_INTERVAL = 60.0
 
+# How long a cluster's view takes to reach the fleet by default.
+OBSERVATION_LAG = 15.0
+
 
 @dataclasses.dataclass(frozen=True)
 class Variant:
@@ -48,6 +51,8 @@ class Variant:
     # Variant A: reconciles running at once, and how long each takes.
     reconcile_workers: int = 100
     reconcile_duration: float = 3.0
+    # Seconds before a cluster's view reaches the fleet.
+    observation_lag: float = OBSERVATION_LAG
 
 
 # Builds a variant's scheduler.
@@ -89,7 +94,12 @@ def simulate(scenario: scenarios.Scenario, variant: Variant, seed: int) -> dict[
     sim = engine.Sim()
     f = fleet.Fleet(sim, fleet.Config(measure_from=scenario.warmup))
     pod_priority = POD_PRIORITY[variant.name] if variant.pod_priority is None else variant.pod_priority
-    config = kube.Config(node_choice=variant.node_choice, gang=variant.cluster_gang, pod_priority=pod_priority)
+    config = kube.Config(
+        node_choice=variant.node_choice,
+        gang=variant.cluster_gang,
+        pod_priority=pod_priority,
+        observation_lag=variant.observation_lag,
+    )
     for spec in scenario.clusters:
         c = f.add_cluster(spec.name, [_pool(spec.name, p) for p in spec.pools], config)
         for p in spec.pools:
